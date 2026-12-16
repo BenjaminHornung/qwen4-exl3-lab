@@ -129,18 +129,37 @@ MODE_LIMITS = {
 # ---------------------------------------------------------------------------
 # HuggingFace datasets-server
 # ---------------------------------------------------------------------------
+def _hf_headers():
+    tok = os.environ.get("HF_TOKEN", "").strip()
+    if not tok:
+        for p in (
+            os.path.expanduser("~/.cache/huggingface/token"),
+            os.path.join(os.environ.get("USERPROFILE", ""), ".cache", "huggingface", "token"),
+        ):
+            if p and os.path.exists(p):
+                try:
+                    tok = open(p, encoding="utf-8").read().strip()
+                    if tok:
+                        break
+                except Exception:
+                    pass
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
+
 def fetch_rows(dataset, config, split, n_rows, start_offset=0, timeout=30):
-    """Fetch up to n_rows rows from the HF datasets-server (paginated, retried)."""
+    """Fetch up to n_rows rows from the HF datasets-server (paginated, auth+429 retried)."""
     rows = []
     off = start_offset
+    headers = _hf_headers()
     while len(rows) < n_rows:
         chunk = min(100, n_rows - len(rows))
-        for attempt in range(4):
+        for attempt in range(6):
             try:
                 r = requests.get(
                     "https://datasets-server.huggingface.co/rows",
                     params={"dataset": dataset, "config": config, "split": split,
                             "offset": off, "length": chunk},
+                    headers=headers,
                     timeout=timeout,
                 )
                 if r.status_code == 200:
@@ -150,6 +169,10 @@ def fetch_rows(dataset, config, split, n_rows, start_offset=0, timeout=30):
                     rows.extend(x["row"] for x in data)
                     off += len(data)
                     break
+                if r.status_code == 429:
+                    ra = float(r.headers.get("Retry-After", 0) or 0)
+                    time.sleep(max(ra, 4 * (attempt + 1)))
+                    continue
             except Exception:
                 pass
             time.sleep(2 * (attempt + 1))

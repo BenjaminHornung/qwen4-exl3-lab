@@ -104,10 +104,18 @@ class FsBonSftDataset(Dataset):
         self.samples = []
         raw = [json.loads(l) for l in open(jsonl_path, encoding="utf-8") if l.strip()]
         for row in raw:
-            prompt = row["prompt"]
+            prompt = row.get("prompt")
+            content = row.get("content")
+            if (not prompt or not content) and isinstance(row.get("messages"), list):
+                for m in row["messages"]:
+                    if m.get("role") == "user" and not prompt:
+                        prompt = m.get("content", "")
+                    elif m.get("role") == "assistant" and not content:
+                        content = m.get("content", "")
+            prompt = (prompt or "").strip()
             reasoning = (row.get("reasoning") or "").strip()
-            content = (row.get("content") or "").strip()
-            if not content:
+            content = (content or "").strip()
+            if not prompt or not content:
                 continue
             # Match native Qwen4 thinking template cleanly: <think>\n...\n</think>\n\n...
             if reasoning:
