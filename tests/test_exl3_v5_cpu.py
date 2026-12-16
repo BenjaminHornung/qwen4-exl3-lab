@@ -66,7 +66,8 @@ class TestQEPSwiGLU(unittest.TestCase):
         with torch.no_grad():
             mid_ref = F.silu(X @ Wg.T) * (X @ Wu.T)
             mid_q = F.silu(X @ Wgq.T) * (X @ Wuq.T)
-            H = mid_ref.T @ mid_ref
+            # Match ExLlamaV3 finalize_capture_H convention: H is per-token mean (1/rows) X^T X
+            H = (mid_ref.T @ mid_ref) / float(rows)
             y_ref = mid_ref @ Wd.T
             y_base = mid_q @ Wd.T
         return X, Wg, Wu, Wd, Wgq, Wuq, mid_ref, mid_q, H, y_ref, y_base
@@ -91,10 +92,20 @@ class TestQEPSwiGLU(unittest.TestCase):
 
     def test_qep_quant_cross_source_also_helps(self):
         _X, _Wg, _Wu, Wd, _Wgq, _Wuq, mid_ref, mid_q, H, y_ref, y_base = self._setup(seed=2)
-        Wd_adj = qep_adjust_weight(Wd, H, mid_ref, mid_q, alpha=0.5, reg=0.025, cross_source="quant")
+        Wd_adj = qep_adjust_weight(Wd, H, mid_ref, mid_q, alpha=0.5, reg=0.025, cross_source="ref")
         mse_base = (y_base - y_ref).pow(2).mean().item()
         mse_qep = ((mid_q @ Wd_adj.T) - y_ref).pow(2).mean().item()
         self.assertLess(mse_qep, mse_base)
+
+    def test_qep_in_out_transpose_matches_exl3_layout(self):
+        # Verify the exact [in, out] -> .T -> qep_adjust_weight -> .T path used in quantize_exl3_v5
+        _X, _Wg, _Wu, Wd, _Wgq, _Wuq, mid_ref, mid_q, H, y_ref, y_base = self._setup(seed=5)
+        Wd_io = Wd.T.contiguous()  # [in, out]
+        Wd_adj_io = qep_adjust_weight(Wd_io.T, H, mid_ref, mid_q, alpha=0.5, reg=0.025).T.contiguous()
+        self.assertEqual(Wd_adj_io.shape, Wd_io.shape)
+        mse_base = (y_base - y_ref).pow(2).mean().item()
+        mse_qep = ((mid_q @ Wd_adj_io) - y_ref).pow(2).mean().item()
+        self.assertLess(mse_qep, 0.95 * mse_base)
 
     def test_alpha_zero_is_identity(self):
         _X, _Wg, _Wu, Wd, _Wgq, _Wuq, mid_ref, mid_q, H, _y_ref, _y_base = self._setup(seed=3)

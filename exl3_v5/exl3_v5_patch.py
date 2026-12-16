@@ -190,12 +190,14 @@ def qep_adjust_weight(
     alpha: float = 0.5,
     reg: float = 0.025,
     order: str = "projection",
-    cross_source: str = "ref",
+    cross_source: str = "quant",
+    H_is_mean: bool = True,
 ) -> torch.Tensor:
     """Return the QEP-adjusted down weight (same dtype/shape as ``weight``).
 
-    ``weight`` [out, in], ``H`` [in, in] (down input Hessian), ``X_ref``/``X_quant``
-    [rows, in] (reference / realized down inputs).
+    ``weight`` [out, in], ``H`` [in, in] (down input Hessian, per-token mean
+    matching ExLlamaV3 ``finalize_capture_H`` when ``H_is_mean=True``),
+    ``X_ref``/``X_quant`` [rows, in] (reference / realized down inputs).
 
     ``order``:
       - ``"projection"`` (default): ``W - alpha * W @ dA^T @ X @ A^-1``, the
@@ -205,26 +207,33 @@ def qep_adjust_weight(
       - ``"gptq"``: ``W - alpha * (A^-1 @ cross) @ W^T``-style variant as used by
         the local v5 combo benchmark.
 
-    ``cross_source`` selects ``X_ref^T dA`` (``"ref"``) or ``X_quant^T dA`` (``"quant"``).
+    ``cross_source`` selects ``X_quant^T dA`` (``"quant"``, exact least-squares
+    normal equation for ``min ||X_quant W_new^T - X_ref W^T||_F^2``) or
+    ``X_ref^T dA`` (``"ref"``).
     """
     if X_ref.numel() == 0 or X_quant.numel() == 0:
         return weight
     W = weight.float()
     Xr = X_ref.float()
-    dX = X_quant.float() - Xr
+    Xq = X_quant.float()
+    dX = Xq - Xr
+    rows = float(Xr.shape[0])
     try:
-        cross = (X_quant.float() if cross_source == "quant" else Xr).T @ dX  # [in, in]
+        X_src = Xq if cross_source == "quant" else Xr
+        cross = (X_src.T @ dX) / rows  # [in, in], per-token mean
+        H_eff = H.float() if H_is_mean else (H.float() / rows)
         if order == "projection":
-            # W (X^+ dA)^T = W dA^T X A^-1: the least-squares error projection (MSE-reducing).
-            Z = _qep_solve_damped(H, cross, reg)
+            # Exact normal eq for min ||X_q (W_new)^T - X_ref W^T||_F^2:
+            # H_eff Z = cross -> W_new = W - alpha * W @ Z^T
+            Z = _qep_solve_damped(H_eff, cross, reg)
             corr = W @ Z.to(W.dtype).T
         elif order == "gptq":
-            Z = _qep_solve_damped(H, cross, reg)
+            Z = _qep_solve_damped(H_eff, cross, reg)
             corr = W @ Z.to(W.dtype)
         else:
-            # Literal reading of `W @ (X_ref^T dA) @ A^-1`. cross and A^-1 do not
+            # Literal reading of `W @ (X^T dA) @ A^-1`. cross and A^-1 do not
             # commute, so this differs from the projection above; kept for exact reproduction.
-            Z = _qep_solve_damped(H, cross.T.contiguous(), reg)
+            Z = _qep_solve_damped(H_eff, cross.T.contiguous(), reg)
             corr = W @ Z.to(W.dtype).T
         out = W - float(alpha) * corr
         if not torch.isfinite(out).all():
@@ -237,7 +246,7 @@ def qep_adjust_weight(
 class _QEPContext:
     """Bounded capture + payload registry for QEP during a conversion run."""
 
-    def __init__(self, rows: int = 32, alpha: float = 0.5, reg: float = 0.025, enabled: bool = True):
+    def __init__(self, rows: int = 256, alpha: float = 0.5, reg: float = 0.025, enabled: bool = True):
         self.rows = max(int(rows), 1)
         self.alpha = float(alpha)
         self.reg = float(reg)
@@ -455,7 +464,7 @@ def apply_exl3_v5_patch(
     use_qep: bool = True,
     qep_alpha: float = 0.5,
     qep_reg: float = 0.025,
-    qep_rows: int = 32,
+    qep_rows: int = 256,
 ) -> None:
     """Apply the 16/16-verified EXL3-v5 patch to ExLlamaV3 1.7.4 in-place."""
     global _QEP_CTX
@@ -540,10 +549,15 @@ def apply_exl3_v5_patch(
         if _QEP_CTX is not None and _QEP_CTX.enabled:
             qep = _QEP_CTX.take(quant_args)
             if qep is not None:
-                weight = qep_adjust_weight(
-                    weight, H_orig, qep["X_ref"], qep["X_quant"],
+                # ExLlamaV3 weight layout is [in, out]; qep_adjust_weight operates on [out, in]
+                # with mean-normalized H_orig [in, in] matching finalize_capture_H.
+                w_adj_oi = qep_adjust_weight(
+                    weight.T, H_orig,
+                    qep["X_ref"].to(device), qep["X_quant"].to(device),
                     alpha=_QEP_CTX.alpha, reg=_QEP_CTX.reg,
+                    H_is_mean=True,
                 )
+                weight = w_adj_oi.T.contiguous()
                 weight_orig = weight.clone()
                 _QEP_CTX.applied += 1
         apply_out_scales, weight_r, g_scale, su, sv = regularize_v5(
