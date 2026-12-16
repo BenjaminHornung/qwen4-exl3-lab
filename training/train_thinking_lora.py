@@ -17,7 +17,7 @@ Key Architecture Safeguards (verified in Gate G0 on transformers 5.26.0 + arXiv 
 import argparse, json, math, os, time
 import torch
 from torch.utils.data import Dataset, DataLoader
-from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig, get_cosine_schedule_with_warmup
+from transformers import AutoConfig, AutoTokenizer, AutoModelForCausalLM, AutoModelForImageTextToText, BitsAndBytesConfig, get_cosine_schedule_with_warmup
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
 TARGET_REGEX = (
@@ -76,11 +76,8 @@ def collate_pad(batch, pad_id: int):
     }
 
 def build_device_map_pin_ple_cpu(model_id: str):
-    """Put everything on cuda:0 EXCEPT the 40 GiB frozen PLE ngram_embedding table (kept on CPU RAM!)."""
-    cfg = AutoConfig.from_pretrained(model_id)
-    # Standard HF AutoModelForCausalLM maps text backbone under `model.*`; keep any ngram/ple_embed on cpu
-    dmap = {"": 0}
-    # Explicit common keys for Qwen4Moe PLE ngram tables (checked against safetensors index if available)
+    """Put everything on cuda:0 EXCEPT frozen 40 GiB PLE ngram_embedding & vision tower (kept on CPU RAM!)."""
+    dmap = {"": 0, "model.visual": "cpu", "visual": "cpu"}
     from huggingface_hub import hf_hub_download
     try:
         idx_p = hf_hub_download(model_id, "model.safetensors.index.json")
@@ -88,16 +85,15 @@ def build_device_map_pin_ple_cpu(model_id: str):
         ple_prefixes = sorted({
             ".".join(k.split(".")[:-1])
             for k in wm.keys()
-            if "ngram" in k.lower() or "per_layer_token_embd" in k.lower()
+            if "ngram" in k.lower() or "per_layer_token_embd" in k.lower() or k.startswith("model.visual.") or k.startswith("visual.")
         })
         for p in ple_prefixes:
-            # Strip `language_model.` if loading text-only CausalLM
             p_clean = p.replace("model.language_model.", "model.")
             dmap[p] = "cpu"
             dmap[p_clean] = "cpu"
-        print(f"[DeviceMap] Pinned PLE ngram modules to CPU RAM: {ple_prefixes}", flush=True)
+        print(f"[DeviceMap] Pinned PLE/visual modules to CPU RAM ({len(ple_prefixes)} prefixes)", flush=True)
     except Exception as e:
-        print(f"[DeviceMap] Warning: could not inspect index ({e}), falling back to default cuda:0", flush=True)
+        print(f"[DeviceMap] Warning: could not inspect index ({e}), falling back to default cuda:0 + visual cpu", flush=True)
     return dmap
 
 def train(args):
@@ -115,16 +111,25 @@ def train(args):
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=torch.bfloat16,
-        llm_int8_skip_modules=["ngram_embedding", "lm_head", "embed_tokens", "mlp.gate"],
+        llm_int8_skip_modules=["ngram_embedding", "lm_head", "embed_tokens", "mlp.gate", "visual"],
     )
     dmap = build_device_map_pin_ple_cpu(args.model)
-    print(f"[Train] Loading {args.model} in 4-bit NF4 (PLE pinned to CPU RAM)...", flush=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model,
-        quantization_config=bnb_cfg,
-        device_map=dmap,
-        dtype=torch.bfloat16,
-    )
+    print(f"[Train] Loading {args.model} in 4-bit NF4 (PLE+visual pinned to CPU RAM)...", flush=True)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model,
+            quantization_config=bnb_cfg,
+            device_map=dmap,
+            dtype=torch.bfloat16,
+        )
+    except Exception as e:
+        print(f"[Train] AutoModelForCausalLM fallback ({type(e).__name__}: {e}) -> AutoModelForImageTextToText", flush=True)
+        model = AutoModelForImageTextToText.from_pretrained(
+            args.model,
+            quantization_config=bnb_cfg,
+            device_map=dmap,
+            dtype=torch.bfloat16,
+        )
     model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
 
     lcfg = LoraConfig(
