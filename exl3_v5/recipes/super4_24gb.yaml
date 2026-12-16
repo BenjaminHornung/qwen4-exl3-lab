@@ -1,0 +1,30 @@
+# Super-4 (~4.10 bpw) for 24 GB GPUs (RX 7900 XTX / RTX 3090 / RTX 4090)
+# Target: ~17.5 GiB VRAM weights (Host embed + Host PLE) -> 360K context (kvarn-k4v2) + MTP!
+# Exploits Nefon Multi-BPW per-layer & per-projection (gate/up vs down_proj) support:
+#   - Dense GDN / QSA / Shared Expert: 6-bit (high precision on 1.3B always-active trunk)
+#   - Edge layers L0-L3 & L36-L39 down_proj: 5-bit (Super Weights protection!)
+#   - Edge layers L0-L3 & L36-L39 gate/up: 4-bit
+#   - Middle layers L4-L35: down_proj 4-bit, gate/up 4-bit (L12-L27 gate/up 3-bit balances Super-4 to ~4.10 bpw!)
+target_bpw: 4.10
+head_bits: 6
+tensors:
+  "*.experts.*": 4
+  "*.layers.12.mlp.experts.*.gate_proj": 3
+  "*.layers.12.mlp.experts.*.up_proj": 3
+  "*.layers.13.mlp.experts.*.gate_proj": 3
+  "*.layers.13.mlp.experts.*.up_proj": 3
+  "*.layers.14.mlp.experts.*.gate_proj": 3
+  "*.layers.14.mlp.experts.*.up_proj": 3
+  "*.layers.15.mlp.experts.*.gate_proj": 3
+  "*.layers.15.mlp.experts.*.up_proj": 3
+  "*.layers.0.mlp.experts.*.down_proj": 5
+  "*.layers.1.mlp.experts.*.down_proj": 5
+  "*.layers.2.mlp.experts.*.down_proj": 5
+  "*.layers.3.mlp.experts.*.down_proj": 5
+  "*.layers.36.mlp.experts.*.down_proj": 5
+  "*.layers.37.mlp.experts.*.down_proj": 5
+  "*.layers.38.mlp.experts.*.down_proj": 5
+  "*.layers.39.mlp.experts.*.down_proj": 5
+  "*.shared_expert.*": 6
+  "*.linear_attn.*": 6
+  "*.self_attn.*": 6

@@ -1,0 +1,20 @@
+# Mid-3 (~3.00 bpw) for 16 GB GPUs (RTX 4080 / 5080 / RX 9070 XT)
+# Target: ~13.3 GiB VRAM weights (Host embed + Host PLE) -> 128K-256K context (kvarn-k4v2) + MTP!
+# - Dense / Shared: 5-6 bit
+# - Edge layers L0-L3 & L36-L39: down_proj 4-bit, gate/up 3-bit
+# - Middle layers L4-L35: down_proj 3-bit, gate/up 3-bit (L8-L31 down_proj 3, gate/up 3; edge down 4 -> ~3.05 bpw)
+target_bpw: 3.05
+head_bits: 6
+tensors:
+  "*.experts.*": 3
+  "*.layers.0.mlp.experts.*.down_proj": 4
+  "*.layers.1.mlp.experts.*.down_proj": 4
+  "*.layers.2.mlp.experts.*.down_proj": 4
+  "*.layers.3.mlp.experts.*.down_proj": 4
+  "*.layers.36.mlp.experts.*.down_proj": 4
+  "*.layers.37.mlp.experts.*.down_proj": 4
+  "*.layers.38.mlp.experts.*.down_proj": 4
+  "*.layers.39.mlp.experts.*.down_proj": 4
+  "*.shared_expert.*": 6
+  "*.linear_attn.*": 5
+  "*.self_attn.*": 6
