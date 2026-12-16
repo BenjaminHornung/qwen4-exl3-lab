@@ -1,0 +1,1277 @@
+#!/usr/bin/env python3
+"""
+Tier 3 (optional) Verifiable-RL GRPO for Swift-Qwen4-35B-A3B-Uncensored-Heretic.
+
+Runs ONLY after Tier 1 and Tier 2 pass the held-out kill gate.
+
+Core properties
+  - PLE: the 40 GiB BF16 `ngram_embedding` stays pinned in CPU Host RAM.
+  - Policy: Tier-2 LoRA (`--tier2-adapter`) with a frozen copy of the same adapter as
+    the reference policy (one 4-bit base + two small adapters, NOT two 20 GiB models).
+  - Group-relative advantage, G = 4..6 rollouts per prompt, KL anchor beta=0.04.
+  - Verifiable reward: sandboxed Python (pytest/assert/stdin-stdout, 3 s), symbolic
+    math equivalence (sympy), JSON tool-call schema, optional German multiple choice.
+  - Correctness-gated length bonus:
+        R = R_acc * (1.0 + lambda_len * max(0, 1 - L / L_ref))
+    so a short WRONG answer gets exactly 0, never a length reward.
+  - Zero leakage: MATH-500, MBPP test (full + sanitized), MGSM-de (train + test) are
+    fingerprinted and every training row is filtered by exact hash + 8-gram overlap +
+    benchmark metadata. The filter fails closed if a held-out source cannot be loaded.
+
+Dry run (CPU, no downloads):
+  python training/train_grpo_tier3.py --dry-run
+"""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from collections import Counter
+
+import torch
+import torch.nn.functional as F
+
+try:
+    import sympy
+except Exception:  # sympy is optional at import time; the verifier reports the fallback
+    sympy = None
+
+TARGET_REGEX = (
+    r".*(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
+    r"|mlp\.shared_expert\.(gate_proj|up_proj|down_proj)"
+    r"|linear_attn\.(in_proj_qkv|out_proj))$"
+)
+
+# --------------------------------------------------------------------------------------
+# Held-out kill-gate registry (STRICT ZERO LEAKAGE)
+# --------------------------------------------------------------------------------------
+HELDOUT_SPECS = [
+    {"name": "MATH-500", "hf": "HuggingFaceH4/MATH-500", "config": "default", "split": "test",
+     "text_cols": ["problem", "solution"], "answer_cols": ["answer"]},
+    {"name": "MBPP-test", "hf": "google-research-datasets/mbpp", "config": "full", "split": "test",
+     "text_cols": ["text", "code", "challenge_test_list"], "list_cols": ["test_list"],
+     "extra_cols": ["test_setup_code"]},
+    {"name": "MBPP-sanitized-test", "hf": "google-research-datasets/mbpp", "config": "sanitized",
+     "split": "test", "text_cols": ["prompt", "code"], "list_cols": ["test_list"]},
+    {"name": "MGSM-de-test", "hf": "juletxara/mgsm", "config": "de", "split": "test",
+     "text_cols": ["question", "equation_solution"], "answer_cols": ["answer"]},
+    {"name": "MGSM-de-train", "hf": "juletxara/mgsm", "config": "de", "split": "train",
+     "text_cols": ["question", "equation_solution"], "answer_cols": ["answer"]},
+]
+
+# Datasets that are translations of GSM8K/MATH and therefore semantically overlap the
+# held-out benchmarks even when exact-string dedup finds nothing. Never load them.
+DENY_DATASETS = {
+    "LumiOpen/opengpt-x_gsm8kx",
+    "Mathoctopus/MGSM8KInstruct_Cross",
+    "8Fai/Mathbench-German",
+    "hendrycks/competition_math",
+}
+
+LEAK_PATTERNS = [re.compile(p) for p in (
+    r"math[-_ ]?500", r"\bmbpp\b", r"\bmgsm\b", r"\bgsm8k\b",
+    r"competition[_ ]math", r"hendrycks",
+)]
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def read_jsonl(path):
+    rows = []
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    return rows
+
+
+def first_present(row, names, default=None):
+    for name in names:
+        if name in row and row[name] not in (None, ""):
+            return row[name]
+    return default
+
+
+# --------------------------------------------------------------------------------------
+# Anti-leakage index
+# --------------------------------------------------------------------------------------
+WORD_RE = re.compile(r"[a-zA-Z0-9_]+")
+
+
+def normalize_text(value):
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    value = unicodedata.normalize("NFKC", value).lower()
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def text_tokens(value):
+    return WORD_RE.findall(normalize_text(value))
+
+
+class AntiLeakIndex:
+    """Exact hash + 8-gram overlap filter against the held-out benchmarks."""
+
+    def __init__(self, n=8, min_shared=3, containment=0.35):
+        self.n, self.min_shared, self.containment = n, min_shared, containment
+        self.exact = set()
+        self.shingles = set()
+        self.sources = Counter()
+
+    @staticmethod
+    def _hash(tokens):
+        return hashlib.blake2b(" ".join(tokens).encode("utf-8"), digest_size=8).digest()
+
+    def add(self, text, source):
+        norm = normalize_text(text)
+        if len(norm) < 16:
+            return
+        self.exact.add(hashlib.sha256(norm.encode("utf-8")).hexdigest())
+        toks = text_tokens(norm)
+        if len(toks) >= self.n:
+            for i in range(len(toks) - self.n + 1):
+                self.shingles.add(self._hash(toks[i:i + self.n]))
+        self.sources[source] += 1
+
+    def check(self, text):
+        norm = normalize_text(text)
+        if not norm:
+            return None
+        if hashlib.sha256(norm.encode("utf-8")).hexdigest() in self.exact:
+            return "exact"
+        toks = text_tokens(norm)
+        if len(toks) < self.n:
+            return None
+        sh = {self._hash(toks[i:i + self.n]) for i in range(len(toks) - self.n + 1)}
+        inter = len(sh & self.shingles)
+        if inter >= self.min_shared or inter / max(len(sh), 1) >= self.containment:
+            return f"ngram:{inter}"
+        return None
+
+
+META_KEYS = (
+    "benchmark_instruction", "benchmark_task_id", "filter_reason", "task_id",
+    "url", "tags", "origin", "sub_dataset_name", "dataset_name",
+)
+
+
+def metadata_leak(row):
+    for key in META_KEYS:
+        if key not in row:
+            continue
+        value = row[key]
+        if value in (None, ""):
+            continue
+        text = normalize_text(value)
+        for pat in LEAK_PATTERNS:
+            if pat.search(text):
+                return f"{key}={text[:80]}"
+    return None
+
+
+def _row_texts(row, spec):
+    texts = []
+    for col in spec.get("text_cols", []):
+        value = row.get(col)
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, list):
+            texts.extend(str(x) for x in value)
+    for col in spec.get("list_cols", []):
+        value = row.get(col)
+        if isinstance(value, list):
+            texts.append("\n".join(str(x) for x in value))
+    for col in spec.get("answer_cols", []) + spec.get("extra_cols", []):
+        value = row.get(col)
+        if value not in (None, ""):
+            texts.append(str(value))
+    return texts
+
+
+def load_heldout_docs(heldout_jsonl="", cache_path=""):
+    if heldout_jsonl:
+        docs = []
+        for row in read_jsonl(heldout_jsonl):
+            docs.append({"source": row.get("source", "heldout"), "text": row.get("text", "")})
+        return docs
+    try:
+        from datasets import load_dataset
+    except Exception as exc:
+        raise SystemExit(
+            f"`datasets` is required to build the held-out index ({exc}). "
+            "Install it on Colab or pass --heldout-jsonl with cached {'source','text'} rows."
+        )
+    docs = []
+    for spec in HELDOUT_SPECS:
+        ds = load_dataset(spec["hf"], spec["config"], split=spec["split"], streaming=True)
+        for row in ds:
+            for text in _row_texts(row, spec):
+                if text and text.strip():
+                    docs.append({"source": spec["name"], "text": text})
+    if cache_path:
+        os.makedirs(os.path.dirname(os.path.abspath(cache_path)), exist_ok=True)
+        with open(cache_path, "w", encoding="utf-8") as f:
+            for doc in docs:
+                f.write(json.dumps(doc, ensure_ascii=False) + "\n")
+        log(f"[HeldOut] Cached {len(docs)} docs -> {cache_path}")
+    return docs
+
+
+def build_leak_index(heldout_jsonl="", cache_path=""):
+    docs = load_heldout_docs(heldout_jsonl, cache_path)
+    index = AntiLeakIndex()
+    for doc in docs:
+        index.add(doc["text"], doc["source"])
+    log(f"[HeldOut] Indexed {len(docs)} documents | sources={dict(index.sources)} | "
+        f"shingles={len(index.shingles)}")
+    return index
+
+
+# --------------------------------------------------------------------------------------
+# Math verifier
+# --------------------------------------------------------------------------------------
+def extract_boxed(text):
+    idx = text.rfind("\\boxed{")
+    if idx < 0:
+        return None
+    i, depth, out = idx + len("\\boxed{"), 1, []
+    while i < len(text) and depth:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        if depth:
+            out.append(ch)
+        i += 1
+    return "".join(out).strip()
+
+
+def extract_final(text):
+    boxed = extract_boxed(text)
+    if boxed:
+        return boxed
+    lines = [ln.strip() for ln in text.strip().splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def normalize_math(value):
+    s = str(value).strip()
+    s = s.replace("$", "").replace("\\left", "").replace("\\right", "")
+    s = re.sub(r"\\(?:,|!|;|:)", "", s)
+    s = s.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
+    s = s.replace("\\cdot", "*").replace("\\times", "*").replace("\\div", "/")
+    s = s.replace("\\pi", "pi").replace("\\infty", "oo")
+    s = re.sub(r"\\text\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\operatorname\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\\sqrt\[([^\]]*)\]\{([^{}]*)\}", r"((\2)**(1/(\1)))", s)
+    s = re.sub(r"\\sqrt\{([^{}]*)\}", r"sqrt(\1)", s)
+    for _ in range(3):
+        s = re.sub(r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r"((\1)/(\2))", s)
+    s = s.replace("^", "**").replace("{", "(").replace("}", ")")
+    s = re.sub(r"(\d)([a-zA-Z(])", r"\1*\2", s)  # implicit 2x -> 2*x
+    s = re.sub(r"\s+", "", s)
+    return s.strip()
+
+
+def _as_expr(value):
+    if sympy is None:
+        return None
+    try:
+        return sympy.sympify(value, evaluate=True)
+    except Exception:
+        return None
+
+
+def math_equiv(pred, gold):
+    if pred is None or gold is None:
+        return False
+    p, g = normalize_math(pred), normalize_math(gold)
+    if not p or not g:
+        return False
+    if p == g:
+        return True
+    try:
+        pf, gf = float(p), float(g)
+        return abs(pf - gf) <= 1e-6 * max(1.0, abs(gf))
+    except Exception:
+        pass
+    try:
+        from fractions import Fraction
+        if Fraction(p) == Fraction(g):
+            return True
+    except Exception:
+        pass
+    if p.count("=") == 1 and g.count("=") == 1:
+        p, g = f"({p.split('=')[0]})-({p.split('=')[1]})", f"({g.split('=')[0]})-({g.split('=')[1]})"
+    ep, eg = _as_expr(p), _as_expr(g)
+    if ep is not None and eg is not None:
+        try:
+            if ep == eg:
+                return True
+            diff = ep - eg
+            if diff == 0:
+                return True
+            if not getattr(diff, "free_symbols", None):
+                return abs(complex(diff.evalf())) < 1e-9
+            return sympy.simplify(diff) == 0
+        except Exception:
+            return False
+    return False
+
+
+# --------------------------------------------------------------------------------------
+# Python verifier (best-effort sandbox: rlimits + timeout + process-group kill)
+# --------------------------------------------------------------------------------------
+BANNED_CODE = re.compile(
+    r"(?i)\b(socket|subprocess|multiprocessing|ctypes|pty|pickle\.loads|"
+    r"shutil\.rmtree|os\.system|os\.popen|os\.fork)\b"
+)
+
+
+def _limit_fn(cpu_seconds):
+    def _fn():
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds + 1))
+            resource.setrlimit(resource.RLIMIT_AS, (4 * 1024 ** 3, 4 * 1024 ** 3))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 ** 2, 8 * 1024 ** 2))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+            try:
+                resource.setrlimit(resource.RLIMIT_NPROC, (64, 64))
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return _fn
+
+
+def _sandbox_env(tmp):
+    keep = {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"}
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    env.update({
+        "HOME": tmp, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp,
+        "PYTHONPATH": tmp, "PYTHONDONTWRITEBYTECODE": "1", "MPLBACKEND": "Agg",
+        "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
+        "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+    })
+    return env
+
+
+def run_subprocess(cmd, cwd, timeout, env, stdin_text=None):
+    kwargs = dict(cwd=cwd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if stdin_text is None:
+        kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        kwargs["stdin"] = subprocess.PIPE
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+        kwargs["preexec_fn"] = _limit_fn(int(math.ceil(timeout)))
+    else:
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        out, err = proc.communicate(input=stdin_text, timeout=timeout)
+        return proc.returncode, out, err, False
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                proc.kill()
+        else:
+            proc.kill()
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        return -9, "", "timeout", True
+
+
+def normalize_output(value):
+    lines = [ln.rstrip() for ln in str(value).replace("\r\n", "\n").strip().split("\n")]
+    return "\n".join(lines)
+
+
+def outputs_match(got, expected):
+    if normalize_output(got) == normalize_output(expected):
+        return True
+    g, e = normalize_output(got).split(), normalize_output(expected).split()
+    if len(g) != len(e):
+        return False
+    for a, b in zip(g, e):
+        try:
+            if abs(float(a) - float(b)) > 1e-6 * max(1.0, abs(float(b))):
+                return False
+        except Exception:
+            if a != b:
+                return False
+    return True
+
+
+def extract_code(text):
+    blocks = re.findall(r"```(?:python|py)?\s*(.*?)```", text, re.S | re.I)
+    return (blocks[-1] if blocks else text).strip()
+
+
+def python_verifier(code, tests=None, setup="", test_code=None, io_tests=None, timeout=3.0):
+    code = extract_code(code)
+    if not code.strip():
+        return False, "empty_code"
+    if BANNED_CODE.search(code):
+        return False, "banned_import"
+    tmp = tempfile.mkdtemp(prefix="grpo_verify_")
+    env = _sandbox_env(tmp)
+    try:
+        with open(os.path.join(tmp, "solution.py"), "w", encoding="utf-8") as f:
+            f.write(code + "\n")
+        if tests:
+            body = "from solution import *\n" + (setup or "") + "\n" + "\n".join(tests) + "\n"
+            with open(os.path.join(tmp, "test_solution.py"), "w", encoding="utf-8") as f:
+                f.write(body)
+            rc, _, err, timed = run_subprocess([sys.executable, "test_solution.py"], tmp, timeout, env)
+            return rc == 0, ("timeout" if timed else ("ok" if rc == 0 else normalize_output(err)[-400:]))
+        if test_code:
+            with open(os.path.join(tmp, "test_solution.py"), "w", encoding="utf-8") as f:
+                f.write(test_code + "\n")
+            has_pytest = False
+            try:
+                import importlib.util
+                has_pytest = importlib.util.find_spec("pytest") is not None
+            except Exception:
+                pass
+            if "def test_" in test_code and has_pytest:
+                cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_solution.py"]
+            elif "def test_" in test_code:
+                runner = (
+                    "import runpy\n"
+                    "ns = runpy.run_path('test_solution.py')\n"
+                    "for name, fn in list(ns.items()):\n"
+                    "    if name.startswith('test_') and callable(fn):\n"
+                    "        fn()\n"
+                )
+                with open(os.path.join(tmp, "run_tests.py"), "w", encoding="utf-8") as f:
+                    f.write(runner)
+                cmd = [sys.executable, "run_tests.py"]
+            else:
+                cmd = [sys.executable, "test_solution.py"]
+            rc, _, err, timed = run_subprocess(cmd, tmp, timeout, env)
+            return rc == 0, ("timeout" if timed else ("ok" if rc == 0 else normalize_output(err)[-400:]))
+        if io_tests:
+            with open(os.path.join(tmp, "main.py"), "w", encoding="utf-8") as f:
+                f.write(code + "\n")
+            for test in io_tests[:3]:
+                rc, out, err, timed = run_subprocess(
+                    [sys.executable, "main.py"], tmp, timeout, env, stdin_text=str(test.get("input", ""))
+                )
+                if timed:
+                    return False, "timeout"
+                if rc != 0:
+                    return False, normalize_output(err)[-400:]
+                if not outputs_match(out, test.get("output", "")):
+                    return False, f"wrong_output: got={normalize_output(out)[:120]!r} exp={normalize_output(test.get('output',''))[:120]!r}"
+            return True, "ok"
+        return False, "no_tests"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------------------
+# Tool-call JSON verifier
+# --------------------------------------------------------------------------------------
+def parse_tools(raw):
+    try:
+        tools = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return {}
+    out = {}
+    for tool in tools or []:
+        if isinstance(tool, dict) and "function" in tool:
+            tool = tool["function"]
+        if not isinstance(tool, dict):
+            continue
+        name = tool.get("name")
+        if name:
+            out[name] = tool.get("parameters") or tool.get("arguments") or {}
+    return out
+
+
+def extract_tool_calls(text):
+    calls = []
+    for pat in (r"<tool_call>\s*(.*?)\s*</tool_call>", r"<functioncall>\s*(.*?)\s*</functioncall>"):
+        for block in re.findall(pat, text, re.S):
+            try:
+                calls.append(json.loads(block))
+            except Exception:
+                pass
+    if not calls:
+        for block in re.findall(r"```(?:json)?\s*(.*?)```", text, re.S):
+            try:
+                obj = json.loads(block)
+                calls.extend(obj if isinstance(obj, list) else [obj])
+            except Exception:
+                pass
+    if not calls:
+        try:
+            obj = json.loads(text.strip())
+            calls.extend(obj if isinstance(obj, list) else [obj])
+        except Exception:
+            pass
+    return calls
+
+
+def canonical_call(obj):
+    if not isinstance(obj, dict):
+        return None, None
+    if isinstance(obj.get("function"), dict):
+        obj = obj["function"]
+    name = obj.get("name") or obj.get("tool") or obj.get("function_name")
+    args = obj.get("arguments", obj.get("parameters", obj.get("args", {})))
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {"_raw": args}
+    return name, args
+
+
+def validate_schema(value, schema):
+    if not schema:
+        return True, ""
+    typ = schema.get("type")
+    if typ is None:
+        typ = "object" if "properties" in schema else ("array" if "items" in schema else None)
+    if typ in ("object", "dict"):
+        if not isinstance(value, dict):
+            return False, f"expected object, got {type(value).__name__}"
+        for req in schema.get("required", []):
+            if req not in value:
+                return False, f"missing required {req}"
+        props = schema.get("properties", {})
+        for key, val in value.items():
+            if key in props:
+                ok, msg = validate_schema(val, props[key])
+                if not ok:
+                    return False, f"{key}: {msg}"
+            elif schema.get("additionalProperties") is False:
+                return False, f"unexpected property {key}"
+    elif typ in ("array", "list"):
+        if not isinstance(value, list):
+            return False, f"expected array, got {type(value).__name__}"
+        for item in value:
+            ok, msg = validate_schema(item, schema.get("items", {}))
+            if not ok:
+                return False, msg
+    elif typ in ("string", "str"):
+        if not isinstance(value, str):
+            return False, f"expected string, got {type(value).__name__}"
+    elif typ in ("integer", "int"):
+        if not isinstance(value, int) or isinstance(value, bool):
+            return False, f"expected integer, got {type(value).__name__}"
+    elif typ in ("number", "float"):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return False, f"expected number, got {type(value).__name__}"
+    elif typ in ("boolean", "bool"):
+        if not isinstance(value, bool):
+            return False, f"expected boolean, got {type(value).__name__}"
+    elif typ == "null" and value is not None:
+        return False, "expected null"
+    if "enum" in schema and value not in schema["enum"]:
+        return False, f"{value!r} not in enum"
+    return True, ""
+
+
+def tool_verifier(text, expected_calls, tool_schemas):
+    expected = expected_calls if isinstance(expected_calls, list) else [expected_calls]
+    expected = [canonical_call(c) for c in expected]
+    expected = [(n, a) for n, a in expected if n]
+    tools = parse_tools(tool_schemas)
+    got_raw = extract_tool_calls(text)
+    if not got_raw:
+        return 0.0, "no_json"
+    got = []
+    for call in got_raw:
+        name, args = canonical_call(call)
+        if not name:
+            return 0.0, "missing_name"
+        if tools and name not in tools:
+            return 0.0, f"unknown_tool:{name}"
+        ok, msg = validate_schema(args, tools.get(name, {}))
+        if not ok:
+            return 0.0, f"schema:{name}:{msg}"
+        got.append((name, args))
+    key = lambda x: (x[0], json.dumps(x[1], sort_keys=True, ensure_ascii=False))
+    if sorted(map(key, got)) != sorted(map(key, expected)):
+        return 0.0, f"mismatch got={len(got)} exp={len(expected)}"
+    return 1.0, "ok"
+
+
+# --------------------------------------------------------------------------------------
+# Multiple-choice verifier (German MMLU-X, validation/dev only)
+# --------------------------------------------------------------------------------------
+def mc_verifier(text, answer_idx, n_choices):
+    letters = "ABCDEFGH"[:n_choices]
+    boxed = extract_boxed(text)
+    candidate = boxed or text
+    found = re.findall(r"\b([A-H])\b", candidate.upper())
+    if not found:
+        return 0.0, "no_letter"
+    idx = letters.find(found[-1])
+    return (1.0 if idx == answer_idx else 0.0), f"got={found[-1]} exp={letters[answer_idx]}"
+
+
+# --------------------------------------------------------------------------------------
+# Reward
+# --------------------------------------------------------------------------------------
+def verify_response(example, response):
+    kind = example.get("verify")
+    if kind == "math":
+        pred = extract_final(response)
+        return (1.0 if math_equiv(pred, example.get("answer")) else 0.0), {"pred": pred}
+    if kind in ("code_assert", "code_pytest"):
+        ok, detail = python_verifier(
+            response, tests=example.get("tests"), setup=example.get("setup", ""),
+            test_code=example.get("test_code"), timeout=example.get("timeout", 3.0),
+        )
+        return (1.0 if ok else 0.0), {"detail": detail}
+    if kind == "code_io":
+        ok, detail = python_verifier(response, io_tests=example.get("io_tests"), timeout=example.get("timeout", 3.0))
+        return (1.0 if ok else 0.0), {"detail": detail}
+    if kind == "tool_json":
+        return tool_verifier(response, example.get("expected_calls", []), example.get("tool_schemas", "[]"))
+    if kind == "mc":
+        return mc_verifier(response, example.get("answer_idx", 0), example.get("n_choices", 4))
+    return 0.0, "unknown_verify_kind"
+
+
+def length_gated_reward(r_acc, n_tokens, len_ref=512, lambda_len=0.2):
+    """R = R_acc * (1 + lambda_len * max(0, 1 - L/L_ref)). Wrong stays exactly 0."""
+    bonus = max(0.0, 1.0 - float(n_tokens) / max(float(len_ref), 1.0))
+    return float(r_acc) * (1.0 + lambda_len * bonus), bonus
+
+
+def compute_reward(example, response, n_tokens, len_ref=512, lambda_len=0.2):
+    r_acc, detail = verify_response(example, response)
+    reward, bonus = length_gated_reward(r_acc, n_tokens, len_ref, lambda_len)
+    detail = dict(detail)
+    detail.update({"r_acc": r_acc, "len_bonus": bonus, "reward": reward, "n_tokens": n_tokens})
+    return reward, r_acc, detail
+
+
+# --------------------------------------------------------------------------------------
+# GRPO math
+# --------------------------------------------------------------------------------------
+def group_advantages(rewards, eps=1e-4):
+    r = torch.tensor(rewards, dtype=torch.float32)
+    if r.numel() < 2 or float(r.std(unbiased=False)) < eps:
+        return torch.zeros_like(r), False
+    return (r - r.mean()) / (r.std(unbiased=False) + eps), True
+
+
+def grpo_pg_kl_loss(logps, ref_logps, mask, advantage, beta=0.04, clip_eps=0.2,
+                    old_logps=None, norm="token"):
+    adv = torch.as_tensor(advantage, dtype=logps.dtype, device=logps.device).view(-1, 1)
+    ratio = torch.ones_like(logps) if old_logps is None else torch.exp(logps - old_logps)
+    surrogate = torch.min(ratio * adv, torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv)
+    pg = -surrogate
+    kl = torch.exp(ref_logps - logps) - (ref_logps - logps) - 1.0
+    per_token = pg + beta * kl
+    mask = mask.to(per_token.dtype)
+    if norm == "token":
+        return (per_token * mask).sum() / mask.sum().clamp_min(1.0)
+    seq = (per_token * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
+    return seq.mean()
+
+
+# --------------------------------------------------------------------------------------
+# Dataset registry (verified IDs / configs / splits)
+# --------------------------------------------------------------------------------------
+TASK_REGISTRY = {
+    "math_openr1": dict(hf="open-r1/OpenR1-Math-220k", config="default", split="train", kind="math",
+                        prompt="problem", answer="answer", limit=4000, require={"correctness_math_verify": True}),
+    "math_deepscaler": dict(hf="agentica-org/DeepScaleR-Preview-Dataset", config="default", split="train",
+                            kind="math", prompt="problem", answer="answer", limit=4000),
+    "code_mbpp_train": dict(hf="google-research-datasets/mbpp", config="full", split="train",
+                            kind="code_assert", prompt="text", tests="test_list", setup="test_setup_code", limit=374),
+    "code_mbpp_validation": dict(hf="google-research-datasets/mbpp", config="full", split="validation",
+                                 kind="code_assert", prompt="text", tests="test_list", setup="test_setup_code", limit=90),
+    "code_kodcode": dict(hf="KodCode/KodCode-V1", config="default", split="train", kind="code_pytest",
+                         prompt="question", tests="test", limit=6000, max_benchmark_similarity=0.60),
+    "code_codeforces": dict(hf="open-r1/codeforces-cots", config="solutions_py_decontaminated", split="train",
+                            kind="code_io", prompt="problem", io_tests="public_tests", limit=2000),
+    "code_code_contests": dict(hf="deepmind/code_contests", config="default", split="train",
+                               kind="code_io", prompt="description", io_tests="public_tests", limit=2000),
+    "tool_hermes": dict(hf="NousResearch/hermes-function-calling-v1", config="func_calling_singleturn",
+                        split="train", kind="tool_json", limit=1893),
+    "tool_apigen": dict(hf="argilla/apigen-function-calling", config="default", split="train",
+                        kind="tool_json", limit=4000),
+    "german_mc": dict(hf="LumiOpen/opengpt-x_mmlux", config="*_DE", split="validation", kind="mc",
+                      limit=1531, optional=True),
+}
+
+
+def _join_test(value):
+    if isinstance(value, list):
+        return "\n".join(str(x) for x in value) + ("\n" if value else "")
+    return str(value)
+
+
+def build_example(task, row, uid):
+    spec = TASK_REGISTRY[task]
+    kind = spec["kind"]
+    base = {"id": f"{task}:{uid}", "task": task, "source": spec["hf"]}
+    if kind == "math":
+        for key, value in spec.get("require", {}).items():
+            if row.get(key) != value:
+                return None
+        prompt = str(row.get(spec["prompt"]) or "").strip()
+        answer = str(row.get(spec["answer"]) or "").strip()
+        if not prompt or not answer:
+            return None
+        return {**base, "verify": "math",
+                "prompt": prompt + "\nPut your final answer inside \\boxed{}.",
+                "answer": answer}
+    if kind == "code_assert":
+        tests = row.get(spec["tests"]) or []
+        if not tests:
+            return None
+        fn = re.search(r"assert\s+([A-Za-z_]\w*)\s*\(", tests[0])
+        hint = f" Name the function `{fn.group(1)}`." if fn else ""
+        prompt = str(row.get(spec["prompt"]) or "").strip()
+        if not prompt:
+            return None
+        return {**base, "verify": "code_assert",
+                "prompt": prompt + hint +
+                          f" Example test: `{tests[0]}`. Return only a Python code block.",
+                "tests": list(tests), "setup": row.get(spec.get("setup", "")) or ""}
+    if kind == "code_pytest":
+        sim = row.get("benchmark_similarity")
+        if sim is not None and float(sim) > spec.get("max_benchmark_similarity", 1.1):
+            return None
+        if str(row.get("filter_reason") or "").strip():
+            return None
+        test_code = str(row.get(spec["tests"]) or "")
+        if "assert" not in test_code and "def test_" not in test_code:
+            return None
+        prompt = str(row.get(spec["prompt"]) or "").strip()
+        if not prompt:
+            return None
+        return {**base, "verify": "code_pytest",
+                "prompt": prompt + "\nReturn only a Python code block.",
+                "test_code": test_code}
+    if kind == "code_io":
+        tests = row.get(spec["io_tests"]) or {}
+        if not isinstance(tests, dict):
+            return None
+        inputs, outputs = tests.get("input") or [], tests.get("output") or []
+        io_tests = [{"input": _join_test(a), "output": _join_test(b)} for a, b in zip(inputs, outputs)][:3]
+        prompt = str(row.get(spec["prompt"]) or "").strip()
+        if not io_tests or not prompt:
+            return None
+        return {**base, "verify": "code_io",
+                "prompt": prompt + "\nRead from stdin and write to stdout. Return only a Python code block.",
+                "io_tests": io_tests}
+    if kind == "tool_json":
+        if "conversations" in row:
+            conv = row["conversations"]
+            system = "\n".join(m.get("value", "") for m in conv if m.get("from") == "system")
+            human = "\n".join(m.get("value", "") for m in conv if m.get("from") == "human")
+            gpt = "\n".join(m.get("value", "") for m in conv if m.get("from") == "gpt")
+            expected = []
+            for block in re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", gpt, re.S):
+                try:
+                    expected.append(json.loads(block))
+                except Exception:
+                    pass
+            if not expected or not human:
+                return None
+            return {**base, "verify": "tool_json",
+                    "prompt": system + "\n\nUser: " + human +
+                              "\nReturn only <tool_call>{...}</tool_call> block(s).",
+                    "expected_calls": expected, "tool_schemas": row.get("tools") or "[]"}
+        if "answers" in row and "query" in row:
+            try:
+                expected = json.loads(row["answers"]) if isinstance(row["answers"], str) else row["answers"]
+            except Exception:
+                return None
+            return {**base, "verify": "tool_json",
+                    "prompt": "Available tools:\n" + str(row.get("tools") or "[]") +
+                              "\n\nUser: " + str(row["query"]) +
+                              "\nReturn only a JSON list of {name, arguments} tool calls.",
+                    "expected_calls": expected, "tool_schemas": row.get("tools") or "[]"}
+        return None
+    if kind == "mc":
+        question, choices, answer = row.get("question"), row.get("choices"), row.get("answer")
+        if not question or not choices or answer is None:
+            return None
+        labels = "ABCDEFGH"
+        prompt = (str(question).strip() + "\nChoices:\n" +
+                  "\n".join(f"{labels[i]}. {c}" for i, c in enumerate(choices)) +
+                  "\nAnswer with the letter in \\boxed{}.")
+        return {**base, "verify": "mc", "prompt": prompt,
+                "answer_idx": int(answer), "n_choices": len(choices)}
+    return None
+
+
+def load_hf_task(task, limit, seed=42):
+    spec = TASK_REGISTRY[task]
+    if spec["hf"] in DENY_DATASETS:
+        log(f"[Data] DENY {spec['hf']} (translation of a held-out source)")
+        return []
+    try:
+        from datasets import get_dataset_config_names, load_dataset
+    except Exception as exc:
+        raise SystemExit(f"`datasets` is required to load HF tasks ({exc}); use --data-jsonl instead.")
+    configs = spec["config"]
+    if configs == "*_DE":
+        configs = [c for c in get_dataset_config_names(spec["hf"]) if c.endswith("_DE")]
+    elif isinstance(configs, str):
+        configs = [configs]
+    rows = []
+    for cfg in configs:
+        ds = load_dataset(spec["hf"], cfg, split=spec["split"], streaming=True)
+        for i, row in enumerate(ds):
+            if len(rows) >= limit:
+                break
+            ex = build_example(task, row, f"{cfg}:{i}")
+            if ex:
+                rows.append(ex)
+        if len(rows) >= limit:
+            break
+    log(f"[Data] {task}: {len(rows)} rows from {spec['hf']} ({spec['split']})")
+    return rows
+
+
+def load_examples(args, leak_index):
+    examples = []
+    if args.data_jsonl:
+        for i, row in enumerate(read_jsonl(args.data_jsonl)):
+            if row.get("verify") and row.get("prompt"):
+                examples.append({**row, "id": row.get("id", f"jsonl:{i}"), "task": row.get("task", "jsonl")})
+    for task in [t.strip() for t in args.tasks.split(",") if t.strip()]:
+        if task not in TASK_REGISTRY:
+            raise SystemExit(f"unknown task {task}; known: {sorted(TASK_REGISTRY)}")
+        spec = TASK_REGISTRY[task]
+        examples.extend(load_hf_task(task, min(spec["limit"], args.max_prompts), args.seed))
+
+    kept, stats, seen = [], Counter(), set()
+    for ex in examples:
+        block = ex["prompt"] + "\n" + json.dumps(
+            {k: ex[k] for k in ("answer", "tests", "test_code", "io_tests", "expected_calls") if k in ex},
+            ensure_ascii=False, sort_keys=True,
+        )
+        leak = metadata_leak(ex) or leak_index.check(ex["prompt"]) or leak_index.check(block)
+        if leak:
+            stats["heldout_" + leak.split(":")[0]] += 1
+            continue
+        h = hashlib.sha256(normalize_text(ex["prompt"]).encode("utf-8")).hexdigest()
+        if h in seen:
+            stats["duplicate"] += 1
+            continue
+        seen.add(h)
+        kept.append(ex)
+    log(f"[AntiLeak] kept={len(kept)}/{len(examples)} dropped={dict(stats)}")
+    if not kept:
+        raise SystemExit("anti-leakage filtering removed every training row")
+    return kept, stats
+
+
+# --------------------------------------------------------------------------------------
+# Model / adapters
+# --------------------------------------------------------------------------------------
+def build_device_map_pin_ple_cpu(model_id):
+    from transformers import AutoConfig
+    from huggingface_hub import hf_hub_download
+    _ = AutoConfig.from_pretrained(model_id)
+    dmap = {"": 0}
+    try:
+        idx_p = hf_hub_download(model_id, "model.safetensors.index.json")
+        weight_map = json.load(open(idx_p))["weight_map"]
+        ple_prefixes = sorted({
+            ".".join(k.split(".")[:-1]) for k in weight_map
+            if "ngram" in k.lower() or "per_layer_token_embd" in k.lower()
+        })
+        for prefix in ple_prefixes:
+            dmap[prefix] = "cpu"
+            dmap[prefix.replace("model.language_model.", "model.")] = "cpu"
+        log(f"[DeviceMap] Pinned PLE ngram modules to CPU RAM: {ple_prefixes}")
+    except Exception as exc:
+        log(f"[DeviceMap] Warning: could not inspect index ({exc}); falling back to cuda:0")
+    return dmap
+
+
+@contextlib.contextmanager
+def use_adapter(model, name):
+    if not name or not hasattr(model, "set_adapter"):
+        yield
+        return
+    prev = getattr(model, "active_adapter", None)
+    model.set_adapter(name)
+    try:
+        yield
+    finally:
+        if prev:
+            model.set_adapter(prev)
+
+
+def load_policy_and_ref(args):
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+
+    tokenizer = AutoTokenizer.from_pretrained(args.model)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token_id = tokenizer.eos_token_id
+    bnb_cfg = BitsAndBytesConfig(
+        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=torch.bfloat16,
+        llm_int8_skip_modules=["ngram_embedding", "lm_head", "embed_tokens", "mlp.gate"],
+    )
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model, quantization_config=bnb_cfg, device_map=build_device_map_pin_ple_cpu(args.model),
+        dtype=torch.bfloat16,
+    )
+    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    model.config.use_cache = False
+
+    if args.tier2_adapter:
+        log(f"[LoRA] Loading Tier-2 adapter as ref+policy: {args.tier2_adapter}")
+        model = PeftModel.from_pretrained(model, args.tier2_adapter, adapter_name="ref", is_trainable=False)
+        model.load_adapter(args.tier2_adapter, adapter_name="policy", is_trainable=True)
+        model.set_adapter("policy")
+    else:
+        log("[LoRA] No --tier2-adapter: fresh policy adapter, reference = base model")
+        model = get_peft_model(model, LoraConfig(
+            r=args.rank, lora_alpha=args.rank * 2, target_modules=TARGET_REGEX,
+            lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
+        ))
+        model.set_adapter("default")
+    return model, tokenizer
+
+
+def param_groups(model):
+    main_params, gdn_params = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        (gdn_params if "linear_attn." in name else main_params).append(param)
+    return main_params, gdn_params
+
+
+# --------------------------------------------------------------------------------------
+# Token log-probs / generation
+# --------------------------------------------------------------------------------------
+def response_mask(input_ids, prompt_len, eos_id):
+    mask = torch.zeros_like(input_ids)
+    for i in range(input_ids.shape[0]):
+        length = 0
+        for token in input_ids[i, prompt_len:].tolist():
+            length += 1
+            if token == eos_id:
+                break
+        mask[i, prompt_len:prompt_len + length] = 1
+    return mask
+
+
+def token_logps(model, input_ids, attention_mask, loss_mask):
+    out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+    # Keep the 248k-vocab tensor in bf16; only the gathered token log-probs are fp32.
+    logits = out.logits[:, :-1]
+    logp = F.log_softmax(logits, dim=-1)
+    target = input_ids[:, 1:]
+    lp = logp.gather(-1, target.unsqueeze(-1)).squeeze(-1).float()
+    return lp, loss_mask[:, 1:].to(lp.dtype)
+
+
+@torch.no_grad()
+def generate_group(model, tokenizer, prompt, group_size, args):
+    was_training = model.training
+    model.eval()
+    enc = tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}], tokenize=True, add_generation_prompt=True,
+        return_tensors="pt",
+    ).to("cuda:0")
+    out = model.generate(
+        input_ids=enc, attention_mask=torch.ones_like(enc),
+        max_new_tokens=args.max_new_tokens, do_sample=True,
+        temperature=args.sample_temperature, top_p=0.95,
+        num_return_sequences=group_size, pad_token_id=tokenizer.pad_token_id,
+    )
+    model.train(was_training)
+    return out, enc.shape[1]
+
+
+# --------------------------------------------------------------------------------------
+# Train
+# --------------------------------------------------------------------------------------
+def train(args):
+    from transformers import get_cosine_schedule_with_warmup
+
+    t0 = time.time()
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    leak_index = build_leak_index(args.heldout_jsonl, os.path.join(args.out_dir, "heldout_index.jsonl"))
+    examples, leak_stats = load_examples(args, leak_index)
+    random.shuffle(examples)
+
+    model, tokenizer = load_policy_and_ref(args)
+    model.train()
+    model.gradient_checkpointing_enable()
+    ref_name = "ref" if "ref" in getattr(model, "peft_config", {}) else None
+    if args.ref_mode == "base":
+        ref_name = None
+
+    main_params, gdn_params = param_groups(model)
+    log(f"[Train] policy params main={sum(p.numel() for p in main_params) / 1e6:.2f}M "
+        f"GDN={sum(p.numel() for p in gdn_params) / 1e6:.2f}M | ref={ref_name or 'base'}")
+    opt = torch.optim.AdamW([
+        {"params": main_params, "lr": args.lr, "weight_decay": 0.01},
+        {"params": gdn_params, "lr": args.lr * args.gdn_lr_mult, "weight_decay": 0.01},
+    ])
+    total_steps = math.ceil(len(examples) / args.grad_accum) * args.epochs
+    if args.max_steps:
+        total_steps = min(total_steps, args.max_steps)
+    sched = get_cosine_schedule_with_warmup(
+        opt, num_warmup_steps=max(5, int(0.05 * total_steps)), num_training_steps=total_steps)
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    metrics_path = os.path.join(args.out_dir, "metrics.jsonl")
+    history = []
+    g_step = 0
+    stats = Counter()
+    sums = Counter()
+    gdn_norms, gdn_spikes, gdn_frozen = [], 0, False
+    stop = False
+
+    for epoch in range(args.epochs):
+        opt.zero_grad(set_to_none=True)
+        for gi, ex in enumerate(examples):
+            seqs, prompt_len = generate_group(model, tokenizer, ex["prompt"], args.group_size, args)
+            rewards, raccs, details, lengths = [], [], [], []
+            for seq in seqs:
+                resp_ids = seq[prompt_len:]
+                text = tokenizer.decode(resp_ids, skip_special_tokens=True)
+                length = int(response_mask(seq.unsqueeze(0), prompt_len, tokenizer.eos_token_id).sum())
+                reward, r_acc, detail = compute_reward(ex, text, length, args.len_ref, args.lambda_len)
+                rewards.append(reward); raccs.append(r_acc); details.append(detail); lengths.append(length)
+            advs, ok = group_advantages(rewards)
+            if not ok:
+                stats["skipped_zero_advantage"] += 1
+                continue
+
+            ids = seqs
+            attn = torch.ones_like(ids)
+            attn[ids == tokenizer.pad_token_id] = 0
+            attn[:, :prompt_len] = 1
+            mask = response_mask(ids, prompt_len, tokenizer.eos_token_id)
+
+            with torch.no_grad():
+                if ref_name:
+                    with use_adapter(model, ref_name):
+                        ref_lp, ref_mask = token_logps(model, ids, attn, mask)
+                else:
+                    with model.disable_adapter():
+                        ref_lp, ref_mask = token_logps(model, ids, attn, mask)
+
+            logp, lp_mask = token_logps(model, ids, attn, mask)
+            loss = grpo_pg_kl_loss(
+                logp, ref_lp, lp_mask, advs, beta=args.beta, clip_eps=args.clip_eps,
+                old_logps=None, norm=args.loss_norm,
+            )
+            (loss / args.grad_accum).backward()
+
+            stats["groups"] += 1
+            stats["responses"] += len(seqs)
+            stats["correct"] += int(sum(raccs))
+            sums["reward"] += sum(rewards) / len(rewards)
+            sums["length"] += sum(lengths) / len(lengths)
+            sums["loss"] += float(loss)
+
+            if (gi + 1) % args.grad_accum == 0 or (gi + 1) == len(examples):
+                gdn_gn = tot_gn = 0.0
+                if not gdn_frozen and gdn_params:
+                    gdn_gn = float(torch.nn.utils.clip_grad_norm_(gdn_params, 1.0))
+                    if len(gdn_norms) >= 10:
+                        med = sorted(gdn_norms)[len(gdn_norms) // 2]
+                        if gdn_gn > 5.0 * max(med, 1e-4):
+                            gdn_spikes += 1
+                            log(f"[WARN] GDN grad-norm spike #{gdn_spikes}: {gdn_gn:.3f} vs median {med:.3f}")
+                            if gdn_spikes >= 2:
+                                log("[KILL-SWITCH] Freezing GDN LoRA params.")
+                                for p in gdn_params:
+                                    p.requires_grad_(False)
+                                    p.grad = None
+                                gdn_frozen = True
+                        else:
+                            gdn_spikes = 0
+                    gdn_norms.append(gdn_gn)
+                tot_gn = float(torch.nn.utils.clip_grad_norm_(main_params, 1.0))
+                opt.step(); sched.step(); opt.zero_grad(set_to_none=True)
+                g_step += 1
+                rec = {
+                    "step": g_step, "epoch": epoch + 1,
+                    "loss": sums["loss"] / max(stats["groups"], 1),
+                    "reward": sums["reward"] / max(stats["groups"], 1),
+                    "accuracy": stats["correct"] / max(stats["responses"], 1),
+                    "mean_len": sums["length"] / max(stats["groups"], 1),
+                    "skipped": stats["skipped_zero_advantage"],
+                    "main_gn": tot_gn, "gdn_gn": gdn_gn, "lr": sched.get_last_lr()[0],
+                    "elapsed_min": (time.time() - t0) / 60,
+                }
+                history.append(rec)
+                with open(metrics_path, "a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(rec) + "\n")
+                stats, sums = Counter(), Counter()
+                if g_step % args.log_every == 0 or g_step == total_steps:
+                    log(f"ep={epoch + 1}/{args.epochs} step={g_step:4d}/{total_steps} | "
+                        f"loss={rec['loss']:.4f} reward={rec['reward']:.3f} acc={rec['accuracy']:.3f} "
+                        f"len={rec['mean_len']:.0f} | main_gn={tot_gn:.3f} gdn_gn={gdn_gn:.3f} | "
+                        f"elapsed={rec['elapsed_min']:.1f}m")
+                if args.save_every > 0 and g_step % args.save_every == 0:
+                    ck = os.path.join(args.out_dir, f"ckpt-{g_step}")
+                    try:
+                        model.save_pretrained(ck, selected_adapters=["policy"])
+                    except TypeError:
+                        model.save_pretrained(ck)
+                    log(f"[Checkpoint] Saved {ck}")
+                if args.max_steps and g_step >= args.max_steps:
+                    stop = True
+                    break
+        if stop:
+            break
+
+    try:
+        model.save_pretrained(args.out_dir, selected_adapters=["policy"])
+    except TypeError:
+        model.save_pretrained(args.out_dir)
+    tokenizer.save_pretrained(args.out_dir)
+    summary = {
+        "steps": g_step, "epochs": args.epochs, "elapsed_min": (time.time() - t0) / 60,
+        "leak_filter": dict(leak_stats), "gdn_frozen": gdn_frozen,
+        "avg_reward": sum(h["reward"] for h in history) / max(len(history), 1),
+        "avg_accuracy": sum(h["accuracy"] for h in history) / max(len(history), 1),
+        "avg_len": sum(h["mean_len"] for h in history) / max(len(history), 1),
+        "peak_vram_gb": (torch.cuda.max_memory_allocated() / 1024 ** 3) if torch.cuda.is_available() else 0.0,
+    }
+    with open(os.path.join(args.out_dir, "metrics.json"), "w", encoding="utf-8") as f:
+        json.dump({"config": vars(args), "summary": summary, "history": history}, f, indent=2)
+    log(f"[DONE] Saved Tier-3 GRPO adapter -> {args.out_dir} in {summary['elapsed_min']:.1f} min")
+    log(f"[Metrics] {json.dumps(summary)}")
+
+
+# --------------------------------------------------------------------------------------
+# Dry run / self-tests
+# --------------------------------------------------------------------------------------
+def self_test():
+    # Anti-leak: exact, near duplicate, and a clean control.
+    idx = AntiLeakIndex()
+    idx.add("Write a function that returns the sum of two integers and handles negative values correctly.", "heldout")
+    assert idx.check("Write a function that returns the sum of two integers and handles negative values correctly.") == "exact"
+    assert idx.check("Write a function that returns the sum of two integers and handles negative values properly.") is not None
+    assert idx.check("Explain Docker bridge versus host networking in one sentence.") is None
+
+    # Math: symbolic and numeric equivalence.
+    assert math_equiv(extract_final(r"so \boxed{\frac{1}{2}}"), "0.5")
+    assert math_equiv(extract_final(r"\boxed{x^2+2x+1}"), "(x+1)^2")
+    assert not math_equiv(extract_final(r"\boxed{3}"), "4")
+
+    # Python: correct, wrong, stdin/stdout, and timeout.
+    ok, _ = python_verifier("def add(a,b):\n    return a+b", tests=["assert add(2,3)==5", "assert add(-1,1)==0"])
+    assert ok
+    ok, _ = python_verifier("def add(a,b):\n    return a-b", tests=["assert add(2,3)==5"])
+    assert not ok
+    ok, _ = python_verifier("import sys\nprint(int(sys.stdin.read())*2)", io_tests=[{"input": "21\n", "output": "42\n"}])
+    assert ok
+    ok, detail = python_verifier("while True:\n    pass", tests=["assert True"], timeout=0.5)
+    assert not ok and detail == "timeout"
+
+    # Tool JSON: valid call passes, wrong type fails.
+    schema = json.dumps([{"name": "weather", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}])
+    assert tool_verifier('<tool_call>{"name":"weather","arguments":{"city":"Berlin"}}</tool_call>',
+                         [{"name": "weather", "arguments": {"city": "Berlin"}}], schema)[0] == 1.0
+    assert tool_verifier('<tool_call>{"name":"weather","arguments":{"city":7}}</tool_call>',
+                         [{"name": "weather", "arguments": {"city": "Berlin"}}], schema)[0] == 0.0
+
+    # Correctness-gated length reward: wrong is exactly zero, never length-bribed.
+    assert length_gated_reward(0.0, 10, 512, 0.2)[0] == 0.0
+    assert length_gated_reward(1.0, 10, 512, 0.2)[0] > 1.0
+    assert length_gated_reward(1.0, 1024, 512, 0.2)[0] == 1.0
+
+    # GRPO: advantages are centred; KL is non-negative and zero at the reference.
+    adv, ok = group_advantages([0.0, 1.0, 0.0, 1.0])
+    assert ok and abs(float(adv.sum())) < 1e-5
+    lp = torch.randn(2, 4)
+    mask = torch.ones(2, 4)
+    assert float(grpo_pg_kl_loss(lp, lp, mask, torch.tensor([0.0, 0.0]))) >= 0.0
+    loss = grpo_pg_kl_loss(lp, lp, mask, torch.tensor([1.0, 1.0]))
+    assert abs(float(loss) + 1.0) < 1e-5
+
+
+def dry_run(args):
+    log("=== Tier-3 GRPO DRY RUN (CPU, no model/dataset download) ===")
+    self_test()
+    log("[Self-test] anti-leak exact/near-dup/clean, sympy math, Python sandbox (pass/wrong/io/timeout), "
+        "tool JSON schema, length-gated reward, GRPO advantage/KL: OK")
+    log(f"[HeldOut] {[s['name'] for s in HELDOUT_SPECS]}")
+    log(f"[Registry] {len(TASK_REGISTRY)} tasks: {', '.join(sorted(TASK_REGISTRY))}")
+    log(f"[Plan] G={args.group_size} beta={args.beta} clip={args.clip_eps} lambda_len={args.lambda_len} "
+        f"L_ref={args.len_ref} loss_norm={args.loss_norm} verify_timeout={args.verify_timeout}s")
+    log("[Budget] ~30-50 CU on 1x H100 80GB for G=4..6 over ~1,200-2,000 prompts; "
+        "PLE 40 GiB stays on CPU (expected VRAM ~50-60 GiB)")
+    log("DRY-RUN OK")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Tier 3 verifiable-RL GRPO (Qwen4-35B-A3B), zero-leakage.")
+    ap.add_argument("--model", default="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
+    ap.add_argument("--tier2-adapter", default="", help="Tier-2 LoRA to resume from (policy + ref)")
+    ap.add_argument("--ref-mode", choices=["tier2", "base"], default="tier2")
+    ap.add_argument("--tasks", default="math_openr1,math_deepscaler,code_mbpp_train,code_mbpp_validation,"
+                                      "code_kodcode,tool_hermes,tool_apigen")
+    ap.add_argument("--data-jsonl", default="", help="prebuilt examples with verify/prompt/... fields")
+    ap.add_argument("--heldout-jsonl", default="", help="cached {'source','text'} held-out docs (offline)")
+    ap.add_argument("--out-dir", default="/tmp/grpo_tier3")
+    ap.add_argument("--rank", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--gdn-lr-mult", type=float, default=0.4)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--group-size", type=int, default=4)
+    ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--sample-temperature", type=float, default=0.8)
+    ap.add_argument("--beta", type=float, default=0.04)
+    ap.add_argument("--clip-eps", type=float, default=0.2)
+    ap.add_argument("--loss-norm", choices=["token", "sequence"], default="token")
+    ap.add_argument("--lambda-len", type=float, default=0.2)
+    ap.add_argument("--len-ref", type=int, default=512)
+    ap.add_argument("--verify-timeout", type=float, default=3.0)
+    ap.add_argument("--grad-accum", type=int, default=4)
+    ap.add_argument("--max-prompts", type=int, default=2000)
+    ap.add_argument("--max-steps", type=int, default=0)
+    ap.add_argument("--save-every", type=int, default=20)
+    ap.add_argument("--log-every", type=int, default=5)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    if args.dry_run:
+        dry_run(args)
+    else:
+        train(args)
+
+
+if __name__ == "__main__":
+    main()
