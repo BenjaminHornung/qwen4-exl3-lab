@@ -1,0 +1,851 @@
+{
+  "summary": {
+    "math500": {
+      "n": 30,
+      "acc": 93.33333333333333,
+      "avg_out": 457.2,
+      "avg_think": 234.83333333333334,
+      "avg_spec": 2.2026666666666666
+    },
+    "mbpp_test": {
+      "n": 30,
+      "acc": 76.66666666666667,
+      "avg_out": 441.3,
+      "avg_think": 256.0,
+      "avg_spec": 2.089
+    },
+    "mgsm_de": {
+      "n": 20,
+      "acc": 90.0,
+      "avg_out": 247.7,
+      "avg_think": 113.15,
+      "avg_spec": 2.019
+    },
+    "easy_0t": {
+      "n": 5,
+      "acc": 100.0,
+      "avg_out": 31.2,
+      "avg_think": 29.4,
+      "avg_spec": 2.0420000000000003
+    },
+    "tool_json": {
+      "n": 5,
+      "acc": 100.0,
+      "avg_out": 81.0,
+      "avg_think": 68.0,
+      "avg_spec": 2.122
+    }
+  },
+  "items": [
+    {
+      "cat": "math500",
+      "name": "test/number_theory/572.json",
+      "pass": true,
+      "out_tokens": 208,
+      "reasoning_tokens": 23,
+      "decode_tps": 342.9,
+      "spec_avg": 2.47
+    },
+    {
+      "cat": "math500",
+      "name": "test/prealgebra/1622.json",
+      "pass": true,
+      "out_tokens": 171,
+      "reasoning_tokens": 29,
+      "decode_tps": 327.7,
+      "spec_avg": 2.33
+    },
+    {
+      "cat": "math500",
+      "name": "test/number_theory/515.json",
+      "pass": true,
+      "out_tokens": 373,
+      "reasoning_tokens": 157,
+      "decode_tps": 315.6,
+      "spec_avg": 2.21
+    },
+    {
+      "cat": "math500",
+      "name": "test/prealgebra/1139.json",
+      "pass": false,
+      "out_tokens": 2048,
+      "reasoning_tokens": 2048,
+      "decode_tps": 277.1,
+      "spec_avg": 1.86
+    },
+    {
+      "cat": "math500",
+      "name": "test/number_theory/1032.json",
+      "pass": true,
+      "out_tokens": 390,
+      "reasoning_tokens": 150,
+      "decode_tps": 296.5,
+      "spec_avg": 2.01
+    },
+    {
+      "cat": "math500",
+      "name": "test/number_theory/737.json",
+      "pass": true,
+      "out_tokens": 400,
+      "reasoning_tokens": 148,
+      "decode_tps": 341.5,
+      "spec_avg": 2.41
+    },
+    {
+      "cat": "math500",
+      "name": "test/geometry/248.json",
+      "pass": true,
+      "out_tokens": 130,
+      "reasoning_tokens": 18,
+      "decode_tps": 314.8,
+      "spec_avg": 2.28
+    },
+    {
+      "cat": "math500",
+      "name": "test/intermediate_algebra/134.json",
+      "pass": true,
+      "out_tokens": 185,
+      "reasoning_tokens": 43,
+      "decode_tps": 341.1,
+      "spec_avg": 2.41
+    },
+    {
+      "cat": "math500",
+      "name": "test/geometry/434.json",
+      "pass": true,
+      "out_tokens": 2048,
+      "reasoning_tokens": 1853,
+      "decode_tps": 247.1,
+      "spec_avg": 1.61
+    },
+    {
+      "cat": "math500",
+      "name": "test/intermediate_algebra/1000.json",
+      "pass": true,
+      "out_tokens": 566,
+      "reasoning_tokens": 220,
+      "decode_tps": 312.1,
+      "spec_avg": 2.33
+    },
+    {
+      "cat": "math500",
+      "name": "test/intermediate_algebra/607.json",
+      "pass": true,
+      "out_tokens": 842,
+      "reasoning_tokens": 393,
+      "decode_tps": 307.6,
+      "spec_avg": 2.19
+    },
+    {
+      "cat": "math500",
+      "name": "test/algebra/1837.json",
+      "pass": true,
+      "out_tokens": 627,
+      "reasoning_tokens": 220,
+      "decode_tps": 336.0,
+      "spec_avg": 2.42
+    },
+    {
+      "cat": "math500",
+      "name": "test/algebra/2427.json",
+      "pass": true,
+      "out_tokens": 452,
+      "reasoning_tokens": 126,
+      "decode_tps": 327.5,
+      "spec_avg": 2.36
+    },
+    {
+      "cat": "math500",
+      "name": "test/counting_and_probability/525.json",
+      "pass": true,
+      "out_tokens": 486,
+      "reasoning_tokens": 225,
+      "decode_tps": 267.5,
+      "spec_avg": 1.79
+    },
+    {
+      "cat": "math500",
+      "name": "test/prealgebra/1840.json",
+      "pass": true,
+      "out_tokens": 243,
+      "reasoning_tokens": 74,
+      "decode_tps": 306.0,
+      "spec_avg": 2.39
+    },
+    {
+      "cat": "math500",
+      "name": "test/counting_and_probability/666.json",
+      "pass": true,
+      "out_tokens": 325,
+      "reasoning_tokens": 132,
+      "decode_tps": 282.7,
+      "spec_avg": 1.85
+    },
+    {
+      "cat": "math500",
+      "name": "test/counting_and_probability/134.json",
+      "pass": true,
+      "out_tokens": 248,
+      "reasoning_tokens": 68,
+      "decode_tps": 297.3,
+      "spec_avg": 2.09
+    },
+    {
+      "cat": "math500",
+      "name": "test/counting_and_probability/119.json",
+      "pass": true,
+      "out_tokens": 453,
+      "reasoning_tokens": 150,
+      "decode_tps": 341.7,
+      "spec_avg": 2.41
+    },
+    {
+      "cat": "math500",
+      "name": "test/number_theory/627.json",
+      "pass": true,
+      "out_tokens": 308,
+      "reasoning_tokens": 47,
+      "decode_tps": 327.8,
+      "spec_avg": 2.33
+    },
+    {
+      "cat": "math500",
+      "name": "test/intermediate_algebra/428.json",
+      "pass": false,
+      "out_tokens": 510,
+      "reasoning_tokens": 183,
+      "decode_tps": 311.6,
+      "spec_avg": 2.33
+    },
+    {
+      "cat": "math500",
+      "name": "test/geometry/967.json",
+      "pass": true,
+      "out_tokens": 172,
+      "reasoning_tokens": 24,
+      "decode_tps": 264.8,
+      "spec_avg": 1.71
+    },
+    {
+      "cat": "math500",
+      "name": "test/algebra/24.json",
+      "pass": true,
+      "out_tokens": 142,
+      "reasoning_tokens": 30,
+      "decode_tps": 288.7,
+      "spec_avg": 1.92
+    },
+    {
+      "cat": "math500",
+      "name": "test/number_theory/45.json",
+      "pass": true,
+      "out_tokens": 289,
+      "reasoning_tokens": 138,
+      "decode_tps": 330.6,
+      "spec_avg": 2.31
+    },
+    {
+      "cat": "math500",
+      "name": "test/prealgebra/930.json",
+      "pass": true,
+      "out_tokens": 136,
+      "reasoning_tokens": 23,
+      "decode_tps": 339.8,
+      "spec_avg": 2.46
+    },
+    {
+      "cat": "math500",
+      "name": "test/geometry/627.json",
+      "pass": true,
+      "out_tokens": 692,
+      "reasoning_tokens": 224,
+      "decode_tps": 311.7,
+      "spec_avg": 2.16
+    },
+    {
+      "cat": "math500",
+      "name": "test/algebra/2214.json",
+      "pass": true,
+      "out_tokens": 163,
+      "reasoning_tokens": 36,
+      "decode_tps": 324.6,
+      "spec_avg": 2.26
+    },
+    {
+      "cat": "math500",
+      "name": "test/prealgebra/1558.json",
+      "pass": true,
+      "out_tokens": 227,
+      "reasoning_tokens": 45,
+      "decode_tps": 322.0,
+      "spec_avg": 2.35
+    },
+    {
+      "cat": "math500",
+      "name": "test/geometry/178.json",
+      "pass": true,
+      "out_tokens": 185,
+      "reasoning_tokens": 12,
+      "decode_tps": 331.0,
+      "spec_avg": 2.34
+    },
+    {
+      "cat": "math500",
+      "name": "test/precalculus/285.json",
+      "pass": true,
+      "out_tokens": 453,
+      "reasoning_tokens": 163,
+      "decode_tps": 314.1,
+      "spec_avg": 2.17
+    },
+    {
+      "cat": "math500",
+      "name": "test/algebra/305.json",
+      "pass": true,
+      "out_tokens": 244,
+      "reasoning_tokens": 43,
+      "decode_tps": 322.8,
+      "spec_avg": 2.32
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_11",
+      "pass": true,
+      "out_tokens": 320,
+      "reasoning_tokens": 146,
+      "decode_tps": 309.8,
+      "spec_avg": 2.14
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_12",
+      "pass": true,
+      "out_tokens": 63,
+      "reasoning_tokens": 24,
+      "decode_tps": 259.1,
+      "spec_avg": 1.58
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_13",
+      "pass": true,
+      "out_tokens": 914,
+      "reasoning_tokens": 642,
+      "decode_tps": 297.1,
+      "spec_avg": 2.09
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_14",
+      "pass": true,
+      "out_tokens": 273,
+      "reasoning_tokens": 67,
+      "decode_tps": 321.9,
+      "spec_avg": 2.29
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_15",
+      "pass": false,
+      "out_tokens": 1407,
+      "reasoning_tokens": 1239,
+      "decode_tps": 248.9,
+      "spec_avg": 1.6
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_16",
+      "pass": true,
+      "out_tokens": 373,
+      "reasoning_tokens": 172,
+      "decode_tps": 293.1,
+      "spec_avg": 1.95
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_17",
+      "pass": true,
+      "out_tokens": 51,
+      "reasoning_tokens": 4,
+      "decode_tps": 327.7,
+      "spec_avg": 2.4
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_18",
+      "pass": false,
+      "out_tokens": 209,
+      "reasoning_tokens": 75,
+      "decode_tps": 287.6,
+      "spec_avg": 1.99
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_19",
+      "pass": true,
+      "out_tokens": 215,
+      "reasoning_tokens": 50,
+      "decode_tps": 330.1,
+      "spec_avg": 2.31
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_20",
+      "pass": true,
+      "out_tokens": 331,
+      "reasoning_tokens": 146,
+      "decode_tps": 296.9,
+      "spec_avg": 2.01
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_21",
+      "pass": true,
+      "out_tokens": 160,
+      "reasoning_tokens": 35,
+      "decode_tps": 335.9,
+      "spec_avg": 2.4
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_22",
+      "pass": false,
+      "out_tokens": 214,
+      "reasoning_tokens": 43,
+      "decode_tps": 318.8,
+      "spec_avg": 2.27
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_23",
+      "pass": true,
+      "out_tokens": 233,
+      "reasoning_tokens": 78,
+      "decode_tps": 319.3,
+      "spec_avg": 2.24
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_24",
+      "pass": true,
+      "out_tokens": 341,
+      "reasoning_tokens": 82,
+      "decode_tps": 315.3,
+      "spec_avg": 2.22
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_25",
+      "pass": true,
+      "out_tokens": 267,
+      "reasoning_tokens": 58,
+      "decode_tps": 320.0,
+      "spec_avg": 2.22
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_26",
+      "pass": true,
+      "out_tokens": 275,
+      "reasoning_tokens": 71,
+      "decode_tps": 323.5,
+      "spec_avg": 2.22
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_27",
+      "pass": true,
+      "out_tokens": 171,
+      "reasoning_tokens": 46,
+      "decode_tps": 306.8,
+      "spec_avg": 2.19
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_28",
+      "pass": true,
+      "out_tokens": 214,
+      "reasoning_tokens": 38,
+      "decode_tps": 330.0,
+      "spec_avg": 2.4
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_29",
+      "pass": true,
+      "out_tokens": 306,
+      "reasoning_tokens": 84,
+      "decode_tps": 272.5,
+      "spec_avg": 2.26
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_30",
+      "pass": true,
+      "out_tokens": 433,
+      "reasoning_tokens": 116,
+      "decode_tps": 307.7,
+      "spec_avg": 2.16
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_31",
+      "pass": false,
+      "out_tokens": 2048,
+      "reasoning_tokens": 2048,
+      "decode_tps": 251.1,
+      "spec_avg": 1.68
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_32",
+      "pass": true,
+      "out_tokens": 303,
+      "reasoning_tokens": 61,
+      "decode_tps": 261.1,
+      "spec_avg": 2.0
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_33",
+      "pass": true,
+      "out_tokens": 248,
+      "reasoning_tokens": 29,
+      "decode_tps": 310.6,
+      "spec_avg": 2.14
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_34",
+      "pass": false,
+      "out_tokens": 1538,
+      "reasoning_tokens": 1234,
+      "decode_tps": 257.1,
+      "spec_avg": 1.75
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_35",
+      "pass": true,
+      "out_tokens": 152,
+      "reasoning_tokens": 50,
+      "decode_tps": 301.3,
+      "spec_avg": 2.04
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_36",
+      "pass": false,
+      "out_tokens": 432,
+      "reasoning_tokens": 149,
+      "decode_tps": 301.1,
+      "spec_avg": 2.06
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_37",
+      "pass": true,
+      "out_tokens": 288,
+      "reasoning_tokens": 64,
+      "decode_tps": 291.4,
+      "spec_avg": 1.91
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_38",
+      "pass": true,
+      "out_tokens": 405,
+      "reasoning_tokens": 204,
+      "decode_tps": 325.1,
+      "spec_avg": 2.29
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_39",
+      "pass": false,
+      "out_tokens": 766,
+      "reasoning_tokens": 488,
+      "decode_tps": 275.8,
+      "spec_avg": 1.88
+    },
+    {
+      "cat": "mbpp_test",
+      "name": "mbpp_40",
+      "pass": true,
+      "out_tokens": 289,
+      "reasoning_tokens": 137,
+      "decode_tps": 294.9,
+      "spec_avg": 1.98
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_0",
+      "pass": true,
+      "out_tokens": 115,
+      "reasoning_tokens": 35,
+      "decode_tps": 274.5,
+      "spec_avg": 1.85
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_1",
+      "pass": true,
+      "out_tokens": 82,
+      "reasoning_tokens": 24,
+      "decode_tps": 301.0,
+      "spec_avg": 2.23
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_2",
+      "pass": true,
+      "out_tokens": 373,
+      "reasoning_tokens": 220,
+      "decode_tps": 280.3,
+      "spec_avg": 1.85
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_3",
+      "pass": true,
+      "out_tokens": 327,
+      "reasoning_tokens": 231,
+      "decode_tps": 287.5,
+      "spec_avg": 1.95
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_4",
+      "pass": true,
+      "out_tokens": 130,
+      "reasoning_tokens": 39,
+      "decode_tps": 296.3,
+      "spec_avg": 2.14
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_5",
+      "pass": false,
+      "out_tokens": 178,
+      "reasoning_tokens": 48,
+      "decode_tps": 298.9,
+      "spec_avg": 2.03
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_6",
+      "pass": true,
+      "out_tokens": 132,
+      "reasoning_tokens": 47,
+      "decode_tps": 344.7,
+      "spec_avg": 2.45
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_7",
+      "pass": true,
+      "out_tokens": 204,
+      "reasoning_tokens": 68,
+      "decode_tps": 305.3,
+      "spec_avg": 2.17
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_8",
+      "pass": true,
+      "out_tokens": 345,
+      "reasoning_tokens": 165,
+      "decode_tps": 276.8,
+      "spec_avg": 1.89
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_9",
+      "pass": true,
+      "out_tokens": 172,
+      "reasoning_tokens": 27,
+      "decode_tps": 273.2,
+      "spec_avg": 1.81
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_10",
+      "pass": true,
+      "out_tokens": 208,
+      "reasoning_tokens": 48,
+      "decode_tps": 296.4,
+      "spec_avg": 2.09
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_11",
+      "pass": true,
+      "out_tokens": 171,
+      "reasoning_tokens": 67,
+      "decode_tps": 278.7,
+      "spec_avg": 2.2
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_12",
+      "pass": false,
+      "out_tokens": 358,
+      "reasoning_tokens": 229,
+      "decode_tps": 241.2,
+      "spec_avg": 1.5
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_13",
+      "pass": true,
+      "out_tokens": 408,
+      "reasoning_tokens": 179,
+      "decode_tps": 294.7,
+      "spec_avg": 2.05
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_14",
+      "pass": true,
+      "out_tokens": 232,
+      "reasoning_tokens": 56,
+      "decode_tps": 304.7,
+      "spec_avg": 2.09
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_15",
+      "pass": true,
+      "out_tokens": 192,
+      "reasoning_tokens": 44,
+      "decode_tps": 311.5,
+      "spec_avg": 2.22
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_16",
+      "pass": true,
+      "out_tokens": 673,
+      "reasoning_tokens": 536,
+      "decode_tps": 265.2,
+      "spec_avg": 1.73
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_17",
+      "pass": true,
+      "out_tokens": 247,
+      "reasoning_tokens": 113,
+      "decode_tps": 315.5,
+      "spec_avg": 2.18
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_18",
+      "pass": true,
+      "out_tokens": 160,
+      "reasoning_tokens": 32,
+      "decode_tps": 302.1,
+      "spec_avg": 2.08
+    },
+    {
+      "cat": "mgsm_de",
+      "name": "mgsm_de_19",
+      "pass": true,
+      "out_tokens": 247,
+      "reasoning_tokens": 55,
+      "decode_tps": 280.9,
+      "spec_avg": 1.87
+    },
+    {
+      "cat": "easy_0t",
+      "name": "cap_at",
+      "pass": true,
+      "out_tokens": 25,
+      "reasoning_tokens": 24,
+      "decode_tps": 290.0,
+      "spec_avg": 2.38
+    },
+    {
+      "cat": "easy_0t",
+      "name": "port_pg",
+      "pass": true,
+      "out_tokens": 26,
+      "reasoning_tokens": 25,
+      "decode_tps": 267.1,
+      "spec_avg": 2.0
+    },
+    {
+      "cat": "easy_0t",
+      "name": "git_st",
+      "pass": true,
+      "out_tokens": 38,
+      "reasoning_tokens": 34,
+      "decode_tps": 266.4,
+      "spec_avg": 2.0
+    },
+    {
+      "cat": "easy_0t",
+      "name": "py_len",
+      "pass": true,
+      "out_tokens": 35,
+      "reasoning_tokens": 34,
+      "decode_tps": 272.9,
+      "spec_avg": 1.83
+    },
+    {
+      "cat": "easy_0t",
+      "name": "mul_17_9",
+      "pass": true,
+      "out_tokens": 32,
+      "reasoning_tokens": 30,
+      "decode_tps": 279.6,
+      "spec_avg": 2.0
+    },
+    {
+      "cat": "tool_json",
+      "name": "j1",
+      "pass": true,
+      "out_tokens": 73,
+      "reasoning_tokens": 59,
+      "decode_tps": 267.5,
+      "spec_avg": 1.88
+    },
+    {
+      "cat": "tool_json",
+      "name": "j2",
+      "pass": true,
+      "out_tokens": 81,
+      "reasoning_tokens": 69,
+      "decode_tps": 304.6,
+      "spec_avg": 2.19
+    },
+    {
+      "cat": "tool_json",
+      "name": "j3",
+      "pass": true,
+      "out_tokens": 76,
+      "reasoning_tokens": 61,
+      "decode_tps": 312.2,
+      "spec_avg": 2.13
+    },
+    {
+      "cat": "tool_json",
+      "name": "j4",
+      "pass": true,
+      "out_tokens": 95,
+      "reasoning_tokens": 82,
+      "decode_tps": 301.7,
+      "spec_avg": 2.13
+    },
+    {
+      "cat": "tool_json",
+      "name": "j5",
+      "pass": true,
+      "out_tokens": 80,
+      "reasoning_tokens": 69,
+      "decode_tps": 317.0,
+      "spec_avg": 2.28
+    }
+  ]
+}
