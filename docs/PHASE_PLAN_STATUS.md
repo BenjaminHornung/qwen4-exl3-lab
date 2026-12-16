@@ -8,7 +8,7 @@ Colab runs go through `scripts/colab_job_driver.sh` (detached, auto-reattach, NO
 | L1 | Extended Stage-0 baseline (`eval_heldout_gate_v2.py`, ~850 tasks) | DONE | `eval/baseline_heldout_v2_full.json` |
 | L2 | Stage-1.5 student-voice hint rewrites → `tier1_v2_safe_mix.jsonl` + HF upload | DONE | `training/tier1_v2_safe_mix.jsonl` (+ manifest), HF `hdbenni/qwen4-exl3-lab-assets` |
 | L3 | Local EXL3-v5 + QEP α=0.5 smoke check (real layer, MSE goes down) | OPEN | local GPU only outside 07:30–17:00 |
-| C1 | Mini-pilot LoRA configs (60 steps, val 10 %) | RUNNING | gdn0x_r32: val 0.686→0.224; gdn04x_r32: val 0.686→0.219; gdn0x_r64: re-run 16.12. 22:24 (arm lost with the G4 session) |
+| C1 | Mini-pilot LoRA configs (60 steps, val 10 %) | RERUN v2 | v1 (INVALID, think-format bug, fixed in 39a0a79): gdn0x_r32 val 0.686→0.224; gdn04x_r32 0.686→0.219; r64 lost. v2 with all 3 arms: driver log /tmp/colab_c1_v2.log (WSL), waiting for G4/H100 since 22:49 |
 | C2 | Tier-1 v2 safe SFT (1 epoch, LR 5e-5, rsLoRA), C1 winner → kill gate #1 | OPEN | |
 | C3 | Tier-2 privileged-context OPSDC (reverse KL) → kill gate #2 | OPEN | |
 | C4 | Tier-3 OC-GRPO + DASH pilot (300 coding edge cases) → kill gate #3 (full GRPO only at ≥+1 pp) | OPEN | |
