@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""Colab H100/A100 Runner for Tier-1 Full-Backbone Thinking-LoRA (auto-terminates VM on exit!)."""
+"""Colab G4/A100 Runner for Tier-1 Full-Backbone Thinking-LoRA (streams live logs, auto-terminates VM!)."""
 import os, subprocess, sys, time
 
-def run(cmd, **kw):
+def run(cmd, cwd=None):
     print(f">>> {cmd}", flush=True)
-    subprocess.run(cmd, shell=True, check=True, **kw)
+    p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in p.stdout:
+        print(line, end="", flush=True)
+    rc = p.wait()
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
 
 def main():
     t0 = time.time()
     run("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader")
     run("free -h && df -h / /tmp")
 
-    # Install exact tested dependencies (Qwen4Moe requires transformers >= 5.26.0)
-    run("pip install -q --upgrade 'transformers>=5.26.0' peft bitsandbytes accelerate huggingface_hub safetensors sentencepiece")
+    # Install exact tested dependencies (Qwen4Moe requires transformers >= 5.26.0 + tiktoken)
+    run("pip install -q --upgrade 'transformers>=5.26.0' peft bitsandbytes accelerate huggingface_hub safetensors sentencepiece tiktoken")
+    run("python3 -c 'import transformers, peft, bitsandbytes, torch; print(\"VERSIONS:\", torch.__version__, transformers.__version__, peft.__version__)'")
 
     # Clone our public lab repo
     if not os.path.isdir("/tmp/qwen4-exl3-lab"):

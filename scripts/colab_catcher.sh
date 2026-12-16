@@ -28,9 +28,8 @@ for ((round=1; round<=MAX_ROUNDS; round++)); do
   for gpu in $GPUS; do
     TMP_OUT="$(mktemp)"
     echo "[$(date '+%H:%M:%S')] [round $round/$MAX_ROUNDS] Trying Colab GPU: $gpu ..." >> "$LOG"
-    /home/hornung/venvs/colab-cli/bin/colab run --gpu "$gpu" "${EXTRA_ARGS[@]}" --timeout 0 "$SCRIPT" > "$TMP_OUT" 2>&1
-    rc=$?
-    cat "$TMP_OUT" >> "$LOG"
+    /home/hornung/venvs/colab-cli/bin/colab run --gpu "$gpu" "${EXTRA_ARGS[@]}" --timeout 0 "$SCRIPT" 2>&1 | tee "$TMP_OUT" >> "$LOG"
+    rc=${PIPESTATUS[0]}
     if [ $rc -eq 0 ]; then
       rm -f "$TMP_OUT"
       echo "[$(date '+%F %T')] COLAB_CATCHER_SUCCESS (gpu=$gpu, round=$round)" >> "$LOG"
