@@ -471,8 +471,23 @@ python training/train_opsdc_tier2.py --tier1-adapter ... --online-generate \
 python training/train_opsdc_tier2.py --dry-run
 ```
 
-Rollout JSONL: `{"id","prompt","response","system","category","reward","correct"}`
+Rollout JSONL: `{"id","prompt","response","reasoning","system","hint","category","reward","correct","finish_reason"}`
 (only `prompt` and `response` are required).
+
+**C3 privileged-context variant (16.12.).** `--teacher-context hint` gives the teacher a hidden
+system block `Reference hint (privileged, do not mention ...): <hint>` (plus the concise
+`--teacher-system`, combinable; `--teacher-system ''` disables it); the student sees only
+`system + prompt`. Response token ids are taken once from the student encoding
+(`full_chat[len(gen_prompt):]`, through `<|im_end|>`) and appended verbatim to the teacher
+prefix, so KL/NLL are computed on identical tokens; reasoning goes into `reasoning_content`
+(Qwen4 encoding renders `<think>R</think>content`). `--teacher-mode same|frozen|base`,
+`--tier1-adapter hdbenni/swift-qwen4-tier1-lora-private/c2_<arm>` (local dir or HF subfolder).
+Model loading is shared with Tier 1 via `training/qwen4_train_common.py` (explicit module-level
+device_map, only the PLE `ngram_embedding` weight on CPU, no `prepare_model_for_kbit_training`).
+Pipeline: `training/build_tier2_prompts.py` (2,000 prompts + hints, §4 filter, manifest) →
+`training/generate_tier2_rollouts.py` (any OpenAI-compatible endpoint; NOT nefon, which drops
+the shared-expert LoRA) → `scripts/colab_run_c3_opsdc.py` (`C3_GENERATE=1` generates on the VM
+with vLLM first).
 
 ### 8.2 `training/train_grpo_tier3.py`
 

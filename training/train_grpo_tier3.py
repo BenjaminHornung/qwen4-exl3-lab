@@ -47,11 +47,10 @@ try:
 except Exception:  # sympy is optional at import time; the verifier reports the fallback
     sympy = None
 
-TARGET_REGEX = (
-    r".*(self_attn\.(q_proj|k_proj|v_proj|o_proj)"
-    r"|mlp\.shared_expert\.(gate_proj|up_proj|down_proj)"
-    r"|linear_attn\.(in_proj_qkv|out_proj))$"
-)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qwen4_train_common import build_target_regex  # noqa: E402
+
+TARGET_REGEX = build_target_regex(0.4)
 
 # --------------------------------------------------------------------------------------
 # Held-out kill-gate registry (STRICT ZERO LEAKAGE)
@@ -1028,24 +1027,9 @@ def load_examples(args, leak_index):
 # Model / adapters
 # --------------------------------------------------------------------------------------
 def build_device_map_pin_ple_cpu(model_id):
-    from transformers import AutoConfig
-    from huggingface_hub import hf_hub_download
-    _ = AutoConfig.from_pretrained(model_id)
-    dmap = {"": 0}
-    try:
-        idx_p = hf_hub_download(model_id, "model.safetensors.index.json")
-        weight_map = json.load(open(idx_p))["weight_map"]
-        ple_prefixes = sorted({
-            ".".join(k.split(".")[:-1]) for k in weight_map
-            if "ngram" in k.lower() or "per_layer_token_embd" in k.lower()
-        })
-        for prefix in ple_prefixes:
-            dmap[prefix] = "cpu"
-            dmap[prefix.replace("model.language_model.", "model.")] = "cpu"
-        log(f"[DeviceMap] Pinned PLE ngram modules to CPU RAM: {ple_prefixes}")
-    except Exception as exc:
-        log(f"[DeviceMap] Warning: could not inspect index ({exc}); falling back to cuda:0")
-    return dmap
+    """Shared explicit module-level map (only the 38 GiB PLE ngram_embedding weight on CPU)."""
+    from qwen4_train_common import build_device_map_pin_ple_cpu as _shared
+    return _shared(model_id)
 
 
 @contextlib.contextmanager
@@ -1063,33 +1047,24 @@ def use_adapter(model, name):
 
 
 def load_policy_and_ref(args):
-    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
-    from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
+    """NF4 backbone via the shared loader (no prepare_model_for_kbit_training: it would upcast the
+    38 GiB CPU BF16 ngram table to fp32), Tier-2 adapter as frozen ref + trainable policy."""
+    from peft import LoraConfig, PeftModel, get_peft_model
+    from qwen4_train_common import check_adapter_targets, load_qwen4_nf4, load_tokenizer, resolve_adapter
 
-    tokenizer = AutoTokenizer.from_pretrained(args.model)
-    if tokenizer.pad_token_id is None:
-        tokenizer.pad_token_id = tokenizer.eos_token_id
-    bnb_cfg = BitsAndBytesConfig(
-        load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=torch.bfloat16,
-        llm_int8_skip_modules=["ngram_embedding", "lm_head", "embed_tokens", "mlp.gate"],
-    )
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model, quantization_config=bnb_cfg, device_map=build_device_map_pin_ple_cpu(args.model),
-        dtype=torch.bfloat16,
-    )
-    model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
-    model.config.use_cache = False
-
-    if args.tier2_adapter:
-        log(f"[LoRA] Loading Tier-2 adapter as ref+policy: {args.tier2_adapter}")
-        model = PeftModel.from_pretrained(model, args.tier2_adapter, adapter_name="ref", is_trainable=False)
-        model.load_adapter(args.tier2_adapter, adapter_name="policy", is_trainable=True)
+    tokenizer = load_tokenizer(args.model)
+    model = load_qwen4_nf4(args.model)
+    adapter_dir = resolve_adapter(args.tier2_adapter, args.tier2_subdir) if args.tier2_adapter else ""
+    if adapter_dir:
+        check_adapter_targets(adapter_dir)
+        log(f"[LoRA] Loading Tier-2 adapter as ref+policy: {adapter_dir}")
+        model = PeftModel.from_pretrained(model, adapter_dir, adapter_name="ref", is_trainable=False)
+        model.load_adapter(adapter_dir, adapter_name="policy", is_trainable=True)
         model.set_adapter("policy")
     else:
         log("[LoRA] No --tier2-adapter: fresh policy adapter, reference = base model")
         model = get_peft_model(model, LoraConfig(
-            r=args.rank, lora_alpha=args.rank * 2, target_modules=TARGET_REGEX,
+            r=args.rank, lora_alpha=args.rank * 2, target_modules=build_target_regex(args.gdn_lr_mult),
             lora_dropout=0.05, bias="none", task_type="CAUSAL_LM",
         ))
         model.set_adapter("default")
@@ -1410,7 +1385,8 @@ def dry_run(args):
     log(f"[Plan] OC-GRPO={args.oc_grpo} clip=[{args.oc_clip_lo}, {args.oc_clip_hi}] "
         f"DASH weight={args.dash_weight} (S1 loop, S3 abandonment, S6 asymmetric length)")
     log("[Budget] ~30-50 CU on 1x H100 80GB for G=4..6 over ~1,200-2,000 prompts; "
-        "PLE 40 GiB stays on CPU (expected VRAM ~50-60 GiB)")
+        "PLE ngram table stays on CPU; backbone measured ~67 GiB post-load on G4 (C1), so G4 96 GB "
+        "is the primary target, H100 80 GB is tight")
     log("DRY-RUN OK")
 
 
@@ -1418,6 +1394,7 @@ def main():
     ap = argparse.ArgumentParser(description="Tier 3 verifiable-RL GRPO (Qwen4-35B-A3B), zero-leakage.")
     ap.add_argument("--model", default="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
     ap.add_argument("--tier2-adapter", default="", help="Tier-2 LoRA to resume from (policy + ref)")
+    ap.add_argument("--tier2-subdir", default="", help="extra subfolder inside --tier2-adapter")
     ap.add_argument("--ref-mode", choices=["tier2", "base"], default="tier2")
     ap.add_argument("--tasks", default="math_openr1,math_deepscaler,code_mbpp_train,code_mbpp_validation,"
                                       "code_kodcode,tool_hermes,tool_apigen")
