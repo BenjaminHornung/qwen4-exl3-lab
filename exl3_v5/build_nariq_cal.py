@@ -114,10 +114,37 @@ class CharTokenizer:
         return self.encode("".join(parts))
 
 
+class Exl3Tokenizer:
+    """Native ExLlamaV3 tokenizer (exact match to convert_model.py, zero transformers dep)."""
+    def __init__(self, model_dir: str):
+        from exllamav3 import Config, Tokenizer
+        cfg = Config.from_directory(model_dir)
+        self.tok = Tokenizer.from_config(cfg)
+        self.vocab_size = int(self.tok.actual_vocab_size)
+        self.random_vocab_hi = self.vocab_size
+
+    def encode(self, text: str) -> list[int]:
+        ids = self.tok.encode(text, encode_special_tokens=True, add_bos=False, add_eos=False)
+        return ids[0].tolist() if hasattr(ids, "tolist") else list(ids)
+
+    def apply_chat_template(self, messages, tools=None) -> list[int]:
+        parts = []
+        if tools:
+            import json as _json
+            tool_block = "\n".join(_json.dumps(t, ensure_ascii=False) for t in tools)
+            parts.append(f"<|im_start|>system\n# Tools\n{tool_block}<|im_end|>\n")
+        for m in messages:
+            parts.append(f"<|im_start|>{m['role']}\n{m.get('content') or ''}<|im_end|>\n")
+        return self.encode("".join(parts))
+
+
 class HFTokenizer:
     def __init__(self, model_dir: str):
         from transformers import AutoTokenizer
-        self.tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+        try:
+            self.tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=False)
+        except Exception:
+            self.tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
         self.vocab_size = len(self.tok)
         # Never sample ids the model's embedding does not cover (added tokens can
         # push len(tokenizer) past the embedding rows).
@@ -145,16 +172,25 @@ class HFTokenizer:
 def make_tokenizer(impl: str, model_dir: str | None):
     if impl == "char":
         return CharTokenizer()
+    if impl == "exl3":
+        if not model_dir:
+            raise SystemExit("--model-dir is required for --tokenizer-impl exl3")
+        return Exl3Tokenizer(model_dir)
     if impl == "hf":
         if not model_dir:
             raise SystemExit("--model-dir is required for --tokenizer-impl hf")
         return HFTokenizer(model_dir)
-    # auto
+    # auto: prefer HF, then native ExLlamaV3 tokenizer, then char fallback
     if model_dir:
         try:
             return HFTokenizer(model_dir)
-        except Exception as e:  # noqa: BLE001
-            print(f" !! HF tokenizer unavailable ({e}); falling back to the byte tokenizer", flush=True)
+        except Exception as e_hf:  # noqa: BLE001
+            try:
+                tok = Exl3Tokenizer(model_dir)
+                print(f" -- Using native ExLlamaV3 tokenizer (vocab={tok.vocab_size})", flush=True)
+                return tok
+            except Exception as e_exl3:  # noqa: BLE001
+                print(f" !! HF ({e_hf}) & ExLlamaV3 ({e_exl3}) tokenizers unavailable; falling back to byte tokenizer", flush=True)
     return CharTokenizer()
 
 
@@ -319,7 +355,7 @@ def main():
     ap.add_argument("--random-vocab-frac", type=float, default=0.05, help="fraction of rows of uniform random vocab (lm_head / rare experts)")
     ap.add_argument("--out", default="nariq_cal_qwen4.safetensors")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--tokenizer-impl", choices=("auto", "hf", "char"), default="auto")
+    ap.add_argument("--tokenizer-impl", choices=("auto", "hf", "exl3", "char"), default="auto")
     ap.add_argument("--dry-run", action="store_true", help="validate inputs and print the mix without tokenizing")
     ap.add_argument("--allow-missing-stock", action="store_true", help="redistribute stock rows to FS-BoN if the corpus is absent")
     args = ap.parse_args()
