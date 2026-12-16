@@ -6,8 +6,8 @@ SCRIPT="${1:?script required}"
 LOG="${2:?log required}"
 GPUS_RAW="${3:-H100,G4,A100}"
 GPUS="${GPUS_RAW//,/ }"
-MAX_ROUNDS="${4:-500}"
-SLEEP_S="${5:-2}"
+MAX_ROUNDS="${4:-200}"
+SLEEP_S="${5:-120}"
 HIGH_MEM="${6:-0}"
 
 export COLAB_CLI_ASSIGN_RETRIES=0
@@ -42,7 +42,7 @@ for ((round=1; round<=MAX_ROUNDS; round++)); do
       exit $rc
     fi
     rm -f "$TMP_OUT"
-    sleep 1
+    sleep 5
   done
   echo "[$(date '+%H:%M:%S')] Round $round exhausted (allocation unavailable); sleeping ${SLEEP_S}s..." >> "$LOG"
   sleep "$SLEEP_S"
