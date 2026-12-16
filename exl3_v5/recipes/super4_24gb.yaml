@@ -1,12 +1,15 @@
-# Super-4 (~4.10 bpw) for 24 GB GPUs (RX 7900 XTX / RTX 3090 / RTX 4090)
-# Target: ~17.5 GiB VRAM weights (Host embed + Host PLE) -> 360K context (kvarn-k4v2) + MTP!
+# Super-4 (~4.08 bpw) for 24 GB GPUs (RX 7900 XTX / RTX 3090 / RTX 4090)
+# Target: ~17 GiB VRAM weights (Host embed + Host PLE) -> 360K context (kvarn-k4v2) + MTP!
+# MTP: ALWAYS pass `-mb 4` (4-bit MTP head). lm_head: 6-bit (`head_bits`).
 # Exploits Nefon Multi-BPW per-layer & per-projection (gate/up vs down_proj) support:
 #   - Dense GDN / QSA / Shared Expert: 6-bit (high precision on 1.3B always-active trunk)
 #   - Edge layers L0-L3 & L36-L39 down_proj: 5-bit (Super Weights protection!)
 #   - Edge layers L0-L3 & L36-L39 gate/up: 4-bit
-#   - Middle layers L4-L35: down_proj 4-bit, gate/up 4-bit (L12-L27 gate/up 3-bit balances Super-4 to ~4.10 bpw!)
-target_bpw: 4.10
+#   - Middle layers L4-L35: down_proj 4-bit, gate/up 4-bit (L12-L15 gate/up 3-bit balances Super-4 to ~4.08 bpw!)
+# Checked by: python exl3_v5/measure_sensitivity.py --check-recipes
+target_bpw: 4.08
 head_bits: 6
+mtp_bits: 4
 tensors:
   "*.experts.*": 4
   "*.layers.12.mlp.experts.*.gate_proj": 3

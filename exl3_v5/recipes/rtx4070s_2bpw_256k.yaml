@@ -1,9 +1,13 @@
-# RTX 4070 SUPER 12 GB — High-Quality 2-Bit (~2.05 bpw) with 256K Context + MTP!
-# Target: ~9.0 GiB VRAM weights (Host embed + Host PLE) + ~0.55 GiB scratch + ~0.92 GiB 256K KV (kvarn-k4v2) = ~10.5 GiB!
-# - Dense GDN: 4-bit, QSA + Shared Expert: 5-bit, Head: 6-bit, MTP: 3-bit
+# RTX 4070 SUPER 12 GB - High-Quality 2-Bit (~2.05 bpw) with 256K Context + MTP!
+# Target: ~9.0 GiB VRAM weights (Host embed + Host PLE) + ~0.55 GiB scratch + ~0.85 GiB 256K KV (kvarn-k4v2) = ~11.1 GiB!
+# MTP: ALWAYS pass `-mb 4` (4-bit MTP head). lm_head: 6-bit (`head_bits`).
+# - Dense GDN: 4-bit, QSA + Shared Expert: 5-bit, Head: 6-bit, MTP: 4-bit
 # - Edge layers L0-L2 & L37-L39 down_proj: 3-bit (Super Weights!), all remaining routed experts: 2-bit
+# - L14-L19 gate/up 1-bit -> brings the trunk to ~2.05 bpw (not 2.14!)
+# Checked by: python exl3_v5/measure_sensitivity.py --check-recipes
 target_bpw: 2.05
 head_bits: 6
+mtp_bits: 4
 tensors:
   "*.experts.*": 2
   "*.layers.0.mlp.experts.*.down_proj": 3
@@ -12,6 +16,18 @@ tensors:
   "*.layers.37.mlp.experts.*.down_proj": 3
   "*.layers.38.mlp.experts.*.down_proj": 3
   "*.layers.39.mlp.experts.*.down_proj": 3
+  "*.layers.14.mlp.experts.*.gate_proj": 1
+  "*.layers.14.mlp.experts.*.up_proj": 1
+  "*.layers.15.mlp.experts.*.gate_proj": 1
+  "*.layers.15.mlp.experts.*.up_proj": 1
+  "*.layers.16.mlp.experts.*.gate_proj": 1
+  "*.layers.16.mlp.experts.*.up_proj": 1
+  "*.layers.17.mlp.experts.*.gate_proj": 1
+  "*.layers.17.mlp.experts.*.up_proj": 1
+  "*.layers.18.mlp.experts.*.gate_proj": 1
+  "*.layers.18.mlp.experts.*.up_proj": 1
+  "*.layers.19.mlp.experts.*.gate_proj": 1
+  "*.layers.19.mlp.experts.*.up_proj": 1
   "*.shared_expert.*": 5
   "*.linear_attn.*": 4
   "*.self_attn.*": 5

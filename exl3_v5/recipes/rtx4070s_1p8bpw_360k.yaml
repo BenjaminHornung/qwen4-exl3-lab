@@ -1,12 +1,17 @@
-# RTX 4070 SUPER 12 GB — Smart-1.8 (~1.80 bpw) with 360K+ Context + MTP + Desktop/IDE Headroom!
-# Target: ~8.2 GiB VRAM weights (Host embed + Host PLE) -> leaves ~2.6-3.0 GiB free for 360K+ KV & Windows desktop!
-# - Dense GDN: 4-bit, QSA + Shared Expert: 5-bit, Head: 6-bit, MTP: 3-bit
+# RTX 4070 SUPER 12 GB - Smart-1.8 (~1.80 bpw) with 360K+ Context + MTP + Desktop/IDE Headroom!
+# Target: ~8.0 GiB VRAM weights (Host embed + Host PLE) -> leaves ~2.6-3.0 GiB free for 360K+ KV & Windows desktop!
+# MTP: ALWAYS pass `-mb 4` (4-bit MTP head). lm_head: 6-bit (`head_bits`).
+# - Dense GDN: 4-bit, QSA + Shared Expert: 5-bit, Head: 6-bit, MTP: 4-bit
 # - Edge layers L0-L2 & L37-L39 down_proj: 3-bit; all other down_proj: 2-bit
-# - Middle layers L10-L29 gate_proj & up_proj: 1-bit (exploits Nefon K=1 Zero-LDS decoder!)
+# - Middle layers L9-L30 gate_proj & up_proj: 1-bit (exploits Nefon K=1 Zero-LDS decoder!)
+# Checked by: python exl3_v5/measure_sensitivity.py --check-recipes
 target_bpw: 1.80
 head_bits: 6
+mtp_bits: 4
 tensors:
   "*.experts.*": 2
+  "*.layers.9.mlp.experts.*.gate_proj": 1
+  "*.layers.9.mlp.experts.*.up_proj": 1
   "*.layers.10.mlp.experts.*.gate_proj": 1
   "*.layers.10.mlp.experts.*.up_proj": 1
   "*.layers.11.mlp.experts.*.gate_proj": 1
@@ -47,6 +52,8 @@ tensors:
   "*.layers.28.mlp.experts.*.up_proj": 1
   "*.layers.29.mlp.experts.*.gate_proj": 1
   "*.layers.29.mlp.experts.*.up_proj": 1
+  "*.layers.30.mlp.experts.*.gate_proj": 1
+  "*.layers.30.mlp.experts.*.up_proj": 1
   "*.layers.0.mlp.experts.*.down_proj": 3
   "*.layers.1.mlp.experts.*.down_proj": 3
   "*.layers.2.mlp.experts.*.down_proj": 3

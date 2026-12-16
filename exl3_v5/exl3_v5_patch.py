@@ -127,6 +127,320 @@ def _refit_scales_s_weighted(
     return Q, su_c, sv_c, err
 
 
+# ---------------------------------------------------------------------------
+# Exact QEP (Quantization Error Propagation) for SwiGLU down_proj
+# ---------------------------------------------------------------------------
+# Quantizing gate_proj/up_proj changes the activation the down projection sees
+# from A_ref = act(X Wg) * (X Wu) to A_q.  QEP absorbs that realized error into
+# the down weight before it is quantized:
+#
+#     W_adj = W - alpha * W @ (X_ref^T dA) @ (H_qq + reg * mean(diag H) I)^-1
+#
+# with dA = A_q - A_ref and H_qq the full (damped) down_proj input Hessian.
+# The inverse is an exact Cholesky solve (jitter + eigh fallback).  Reference
+# activations are captured during the ordinary calibration forward pass as a
+# bounded ring buffer per Linear, so this runs end-to-end inside
+# convert_model_v5.py with no extra calibration pass and bounded VRAM
+# (qep_rows * width * 2 bytes per linear, cleared when the next module starts).
+_QEP_CTX = None
+
+
+def _qep_role(key: str) -> str | None:
+    for part in key.split("."):
+        if part in ("gate_proj", "up_proj", "down_proj"):
+            return part
+    return None
+
+
+def _qep_sibling_key(key: str, role: str) -> str:
+    parts = key.split(".")
+    for i, part in enumerate(parts):
+        if part in ("gate_proj", "up_proj", "down_proj"):
+            parts[i] = role
+            return ".".join(parts)
+    head, _, _ = key.rpartition(".")
+    return f"{head}.{role}"
+
+
+def _qep_solve_damped(H: torch.Tensor, B: torch.Tensor, reg: float = 0.025, dtype=torch.float64):
+    """Exact solve of (H + reg*mean(diag H) I) Z = B. Cholesky, jitter retries, eigh fallback."""
+    Hd = H.to(dtype)
+    dm = Hd.diagonal().mean().clamp_min(1e-30)
+    ridge = float(reg) * dm
+    A = Hd.clone()
+    A.diagonal().add_(ridge)
+    B = B.to(dtype)
+    for _ in range(4):
+        try:
+            L = torch.linalg.cholesky(A)
+            return torch.cholesky_solve(B, L)
+        except Exception:
+            A = A.clone()
+            A.diagonal().add_(ridge)
+    ev, U = torch.linalg.eigh(A)
+    ev = ev.clamp_min(ridge)
+    return U @ ((U.T @ B) / ev.unsqueeze(1))
+
+
+def qep_adjust_weight(
+    weight: torch.Tensor,
+    H: torch.Tensor,
+    X_ref: torch.Tensor,
+    X_quant: torch.Tensor,
+    alpha: float = 0.5,
+    reg: float = 0.025,
+    order: str = "projection",
+    cross_source: str = "ref",
+) -> torch.Tensor:
+    """Return the QEP-adjusted down weight (same dtype/shape as ``weight``).
+
+    ``weight`` [out, in], ``H`` [in, in] (down input Hessian), ``X_ref``/``X_quant``
+    [rows, in] (reference / realized down inputs).
+
+    ``order``:
+      - ``"projection"`` (default): ``W - alpha * W @ dA^T @ X @ A^-1``, the
+        least-squares projection of the realized activation error (MSE-reducing).
+      - ``"written"``: the literal ``W @ (X^T dA) @ A^-1`` product; ``X^T dA`` and
+        ``A^-1`` do not commute, so this is a different (usually worse) direction.
+      - ``"gptq"``: ``W - alpha * (A^-1 @ cross) @ W^T``-style variant as used by
+        the local v5 combo benchmark.
+
+    ``cross_source`` selects ``X_ref^T dA`` (``"ref"``) or ``X_quant^T dA`` (``"quant"``).
+    """
+    if X_ref.numel() == 0 or X_quant.numel() == 0:
+        return weight
+    W = weight.float()
+    Xr = X_ref.float()
+    dX = X_quant.float() - Xr
+    try:
+        cross = (X_quant.float() if cross_source == "quant" else Xr).T @ dX  # [in, in]
+        if order == "projection":
+            # W (X^+ dA)^T = W dA^T X A^-1: the least-squares error projection (MSE-reducing).
+            Z = _qep_solve_damped(H, cross, reg)
+            corr = W @ Z.to(W.dtype).T
+        elif order == "gptq":
+            Z = _qep_solve_damped(H, cross, reg)
+            corr = W @ Z.to(W.dtype)
+        else:
+            # Literal reading of `W @ (X_ref^T dA) @ A^-1`. cross and A^-1 do not
+            # commute, so this differs from the projection above; kept for exact reproduction.
+            Z = _qep_solve_damped(H, cross.T.contiguous(), reg)
+            corr = W @ Z.to(W.dtype).T
+        out = W - float(alpha) * corr
+        if not torch.isfinite(out).all():
+            return weight
+        return out.to(weight.dtype)
+    except Exception:
+        return weight
+
+
+class _QEPContext:
+    """Bounded capture + payload registry for QEP during a conversion run."""
+
+    def __init__(self, rows: int = 32, alpha: float = 0.5, reg: float = 0.025, enabled: bool = True):
+        self.rows = max(int(rows), 1)
+        self.alpha = float(alpha)
+        self.reg = float(reg)
+        self.enabled = bool(enabled)
+        self.captures: dict = {}   # key -> {"buf": [rows, width] fp16, "pos": int}
+        self.linears: dict = {}    # key -> Linear
+        self.pending: dict = {}    # down key -> payload consumed by quantize_exl3_v5
+        self.capture_id = None
+        self.errors = 0
+        self.applied = 0
+
+    def reset(self):
+        self.captures.clear()
+        self.linears.clear()
+        self.pending.clear()
+        self.capture_id = None
+
+    # -- capture ---------------------------------------------------------
+    def observe(self, linear, x: torch.Tensor, params: dict):
+        if not self.enabled or x is None or x.numel() == 0:
+            return
+        role = _qep_role(linear.key)
+        if role is None:
+            return
+        qmap = getattr(linear, "qmap", None)
+        cap_dict = params.get("capture") or {}
+        if qmap is None or (cap_dict and qmap not in cap_dict):
+            return
+        cid = id(cap_dict)
+        if cid != self.capture_id:
+            self.reset()
+            self.capture_id = cid
+        if role == "down_proj":
+            first = int(getattr(linear, "first_in_feature", 0) or 0)
+            width = int(getattr(linear, "in_features", x.shape[-1]))
+            if x.shape[-1] > width:
+                x = x[..., first:first + width]
+        x = x.reshape(-1, x.shape[-1]).detach()
+        cap = self.captures.get(linear.key)
+        if cap is None:
+            cap = self.captures[linear.key] = {
+                "buf": torch.zeros((self.rows, x.shape[-1]), dtype=torch.float16, device=x.device),
+                "pos": 0,
+            }
+        if cap["buf"].shape[1] != x.shape[1]:
+            return
+        n = min(x.shape[0], self.rows)
+        if n:
+            start = cap["pos"] + x.shape[0] - n
+            idx = torch.arange(start, start + n, device=x.device) % self.rows
+            cap["buf"][idx] = x[-n:].to(torch.float16)
+        cap["pos"] += x.shape[0]
+        self.linears[linear.key] = linear
+
+    def _ordered_rows(self, key: str):
+        cap = self.captures.get(key)
+        if cap is None or cap["pos"] == 0:
+            return None
+        total = min(cap["pos"], self.rows)
+        start = cap["pos"] - total
+        idx = torch.arange(start, start + total, device=cap["buf"].device) % self.rows
+        return cap["buf"][idx].float()
+
+    # -- payload ---------------------------------------------------------
+    def can_pair(self, down_key: str) -> bool:
+        gk = _qep_sibling_key(down_key, "gate_proj")
+        uk = _qep_sibling_key(down_key, "up_proj")
+        if down_key not in self.captures:
+            return False
+        if gk not in self.captures and uk not in self.captures:
+            return False
+        for k in (gk, uk):
+            lin = self.linears.get(k)
+            if lin is not None and getattr(getattr(lin, "inner", None), "trellis", None) is not None:
+                return True
+        return False
+
+    @staticmethod
+    def _reconstruct(linear):
+        inner = getattr(linear, "inner", None)
+        if inner is None or not hasattr(inner, "get_weight_tensor"):
+            return None
+        swapped = getattr(inner, "swap_device", None)
+        try:
+            if swapped is not None:
+                inner.unswap_cpu()
+            return inner.get_weight_tensor()
+        finally:
+            if swapped is not None:
+                inner.swap_cpu()
+
+    def build_payload(self, down_linear):
+        key = down_linear.key
+        gk = _qep_sibling_key(key, "gate_proj")
+        uk = _qep_sibling_key(key, "up_proj")
+        x = self._ordered_rows(gk)
+        if x is None:
+            x = self._ordered_rows(uk)
+        a_ref = self._ordered_rows(key)
+        gl, ul = self.linears.get(gk), self.linears.get(uk)
+        if x is None or a_ref is None or gl is None or ul is None:
+            return None
+        wg, wu = self._reconstruct(gl), self._reconstruct(ul)
+        if wg is None or wu is None:
+            return None
+        try:
+            with torch.no_grad():
+                xf = x.to(wg.device).float()
+                if wg.shape[0] != xf.shape[1]:
+                    wg, wu = wg.T, wu.T
+                a_q = torch.nn.functional.silu(xf @ wg.float()) * (xf @ wu.float())
+            m = min(a_q.shape[0], a_ref.shape[0])
+            n = min(a_q.shape[1], a_ref.shape[1])
+            if m == 0 or n == 0:
+                return None
+            return {"X_ref": a_ref[:m, :n].contiguous(), "X_quant": a_q[:m, :n].contiguous()}
+        except Exception:
+            self.errors += 1
+            return None
+
+    def take(self, quant_args: dict):
+        key = quant_args.get("key") if isinstance(quant_args, dict) else None
+        if key is None:
+            return None
+        return self.pending.pop(key, None)
+
+
+def _qep_wrap_quantize(orig):
+    """Wrap convert_model.quantize_linears_* so gate/up are quantized before down and
+    QEP payloads exist when down is quantized."""
+
+    def wrapper(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+        ctx = _QEP_CTX
+        call = lambda ls: orig(args, ls, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens)
+        if ctx is None or not ctx.enabled or not linears:
+            return call(linears)
+        try:
+            gu = [l for l in linears
+                  if _qep_role(l.key) in ("gate_proj", "up_proj") and l.key in ctx.captures
+                  and getattr(getattr(l, "inner", None), "trellis", None) is None]
+            dn = [l for l in linears if _qep_role(l.key) == "down_proj" and ctx.can_pair(l.key)]
+            if not dn:
+                return call(linears)
+            chosen = {id(l) for l in gu} | {id(l) for l in dn}
+            rest = [l for l in linears if id(l) not in chosen]
+            if gu:
+                call(gu)
+            pending = {}
+            for d in dn:
+                p = ctx.build_payload(d)
+                if p is not None:
+                    pending[d.key] = p
+            if pending:
+                ctx.pending.update(pending)
+            call(dn)
+            if rest:
+                call(rest)
+            return None
+        except Exception:
+            ctx.errors += 1
+            remaining = [l for l in linears if getattr(getattr(l, "inner", None), "trellis", None) is None]
+            return call(remaining) if remaining else None
+        finally:
+            if ctx is not None:
+                ctx.pending.clear()
+
+    wrapper._qwen4_qep_wrapped = True
+    return wrapper
+
+
+def install_qep_converter_hooks(convert_model_module=None) -> None:
+    """Install the activation-capture hook (and, when given, the converter ordering hooks)."""
+    if _QEP_CTX is None or not _QEP_CTX.enabled:
+        return
+    try:
+        from exllamav3.modules.linear import Linear as _Linear
+
+        if not getattr(_Linear, "_qwen4_qep_capture", False):
+            _orig_forward = _Linear.forward
+
+            def _forward_capture(self, x, params, out_dtype=None):
+                y = _orig_forward(self, x, params, out_dtype)
+                ctx = _QEP_CTX
+                if (ctx is not None and ctx.enabled and isinstance(params, dict)
+                        and "capture" in params and not params.get("activate_all_experts")):
+                    try:
+                        ctx.observe(self, x, params)
+                    except Exception:
+                        ctx.errors += 1
+                return y
+
+            _Linear.forward = _forward_capture
+            _Linear._qwen4_qep_capture = True
+    except Exception:
+        pass
+    if convert_model_module is None:
+        return
+    for name in ("quantize_linears_single", "quantize_linears_parallel"):
+        fn = getattr(convert_model_module, name, None)
+        if fn is not None and not getattr(fn, "_qwen4_qep_wrapped", False):
+            setattr(convert_model_module, name, _qep_wrap_quantize(fn))
+
+
 def apply_exl3_v5_patch(
     tilt_exp: float = -0.12,
     tilt_floor: float = 0.1,
@@ -138,8 +452,13 @@ def apply_exl3_v5_patch(
     refit_rounds: int = 4,
     refit_ridge: float = 0.005,
     max_2s_out_dim: int = 8192,
+    use_qep: bool = True,
+    qep_alpha: float = 0.5,
+    qep_reg: float = 0.025,
+    qep_rows: int = 32,
 ) -> None:
     """Apply the 16/16-verified EXL3-v5 patch to ExLlamaV3 1.7.4 in-place."""
+    global _QEP_CTX
     from exllamav3.modules.quant.exl3_lib import quantize as qmod
 
     if getattr(qmod, "_qwen4_exl3_v5_patched", False):
@@ -217,11 +536,19 @@ def apply_exl3_v5_patch(
             H_data["L"] = H_data["L"].cpu()
 
         weight_orig = weight.clone()
+        H_orig = qmod.unrotate_H(H.to(device), H_data["su"])
+        if _QEP_CTX is not None and _QEP_CTX.enabled:
+            qep = _QEP_CTX.take(quant_args)
+            if qep is not None:
+                weight = qep_adjust_weight(
+                    weight, H_orig, qep["X_ref"], qep["X_quant"],
+                    alpha=_QEP_CTX.alpha, reg=_QEP_CTX.reg,
+                )
+                weight_orig = weight.clone()
+                _QEP_CTX.applied += 1
         apply_out_scales, weight_r, g_scale, su, sv = regularize_v5(
             weight, su, sv, quant_args, verbose, H_diag, None, q_fallback=False
         )
-
-        H_orig = qmod.unrotate_H(H.to(device), H_data["su"])
         H_in_rot = _scaled_H_rot_gpu(H_orig, su, qmod)
 
         out_sens = quant_args.get("out_hessian_diag")
@@ -298,9 +625,15 @@ def apply_exl3_v5_patch(
     qmod.quantize_exl3 = quantize_exl3_v5
     qmod.quantize_exl3_batch = quantize_exl3_batch_v5
     qmod._qwen4_exl3_v5_patched = True
+    if use_qep:
+        _QEP_CTX = _QEPContext(rows=qep_rows, alpha=qep_alpha, reg=qep_reg, enabled=True)
+        install_qep_converter_hooks()
+    else:
+        _QEP_CTX = None
     print(
         f"[EXL3-v5] Active: tilt={tilt_exp}, sign_trials={sign_trials}, "
         f"promote_mlp_sens={promote_mlp_sens}, 2D-ActOrder={use_actorder}, "
-        f"2S-Diag-LDLQ={use_2s_diag_ldlq}, S-refit(r={refit_rounds}, ridge={refit_ridge})",
+        f"2S-Diag-LDLQ={use_2s_diag_ldlq}, S-refit(r={refit_rounds}, ridge={refit_ridge}), "
+        f"QEP={'off' if not use_qep else f'a={qep_alpha}, reg={qep_reg}, rows={qep_rows}'}",
         flush=True,
     )

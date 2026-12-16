@@ -29,12 +29,21 @@ Verified on real `Swift-Qwen4-35B-A3B-Uncensored-Heretic` Layer 3 weights (65,53
 
 ### Usage
 ```bash
+# 1) Build the NariQ mixed calibration (FS-BoN chat 55% + ExLlamaV3 stock 40% + random-vocab 5%)
+python exl3_v5/build_nariq_cal.py \
+  --model-dir /path/to/bf16_model \
+  --fsbon-jsonl training/tier1_fsbon_dataset.jsonl \
+  --cal-rows 128 --cal-cols 4096 \
+  --out nariq_cal_qwen4.safetensors
+
+# 2) Convert with EXL3-v5 (QEP on by default, MTP always -mb 4)
 python exl3_v5/convert_model_v5.py \
   -i /path/to/bf16_model \
   -w /path/to/work \
   -o /path/to/out \
   -rcp exl3_v5/recipes/super4_24gb.yaml \
-  -mb 4 -hq 1 -vb 16 -eb 16 -cb mul1 --out_scales auto -mae 0.01 -cr 250 -cc 2048
+  -mb 4 -hq 1 -vb 16 -eb 16 -cb mul1 --out_scales auto -mae 0.01 \
+  -cd nariq_cal_qwen4.safetensors -cc 4096 -cr 128
 ```
 
 ---
@@ -45,10 +54,12 @@ Designed for Nefon's heterogeneous per-layer/per-projection Multi-BPW support (`
 
 | Recipe | Target GPU | Avg BPW | Est. Weights VRAM (Host PLE+Embed) | Context (`kvarn-k4v2`) | Notes |
 |---|---|---:|---:|---:|---|
-| [`super4_24gb.yaml`](exl3_v5/recipes/super4_24gb.yaml) | **24 GB** (RX 7900 XTX / 3090 / 4090) | `~4.10` | `~17.5 GiB` | **360K** (+ MTP) | L0–3 & L36–39 `down_proj` 5-bit (*Super Weights*), L12–15 `gate/up` 3-bit, Trunk 6-bit |
-| [`mid3_16gb.yaml`](exl3_v5/recipes/mid3_16gb.yaml) | **16 GB** (RTX 4080/5080 / RX 9070 XT) | `~3.05` | `~13.3 GiB` | **128K–256K** (+ MTP) | Edge `down_proj` 4-bit, rest 3-bit, QSA/Shared 6-bit, GDN 5-bit |
-| [`rtx4070s_2bpw_256k.yaml`](exl3_v5/recipes/rtx4070s_2bpw_256k.yaml) | **12 GB** (RTX 4070 SUPER) | `~2.05` | `~9.0 GiB` | **256K** (+ MTP) | Edge `down_proj` 3-bit, rest 2-bit; pair with E2E-QP scale recovery |
-| [`rtx4070s_1p8bpw_360k.yaml`](exl3_v5/recipes/rtx4070s_1p8bpw_360k.yaml) | **12 GB** (RTX 4070 SUPER + Desktop) | `~1.80` | `~8.2 GiB` | **360K+** (+ MTP) | Uses `K=1` on middle `gate/up` (L10–29) for extra Windows desktop VRAM headroom |
+| [`super4_24gb.yaml`](exl3_v5/recipes/super4_24gb.yaml) | **24 GB** (RX 7900 XTX / 3090 / 4090) | `~4.08` | `~16.9 GiB` | **360K** (+ MTP `-mb 4`) | L0–3 & L36–39 `down_proj` 5-bit (*Super Weights*), L12–15 `gate/up` 3-bit, Trunk 6-bit |
+| [`mid3_16gb.yaml`](exl3_v5/recipes/mid3_16gb.yaml) | **16 GB** (RTX 4080/5080 / RX 9070 XT) | `~3.05` | `~12.9 GiB` | **192K** (+ MTP `-mb 4`) | Edge `down_proj` 4-bit, rest 3-bit, L10–15 `gate/up` 2-bit, QSA/Shared/GDN 5-bit |
+| [`rtx4070s_2bpw_256k.yaml`](exl3_v5/recipes/rtx4070s_2bpw_256k.yaml) | **12 GB** (RTX 4070 SUPER) | `~2.05` | `~8.9 GiB` | **256K** (+ MTP `-mb 4`) | Edge `down_proj` 3-bit, rest 2-bit, L14–19 `gate/up` 1-bit; pair with E2E-QP scale recovery |
+| [`rtx4070s_1p8bpw_360k.yaml`](exl3_v5/recipes/rtx4070s_1p8bpw_360k.yaml) | **12 GB** (RTX 4070 SUPER + Desktop) | `~1.80` | `~7.9 GiB` | **360K+** (+ MTP `-mb 4`) | Uses `K=1` on middle `gate/up` (L9–30) for extra Windows desktop VRAM headroom |
+
+`Avg BPW` is the parameter-weighted trunk BPW (the YAML assignment); `lm_head` at 6-bit (`head_bits`) and the MTP layers at `-mb 4` are counted in the VRAM column. Recompute any time with `python exl3_v5/measure_sensitivity.py --check-recipes`.
 
 ---
 
@@ -64,18 +75,25 @@ Designed for Nefon's heterogeneous per-layer/per-projection Multi-BPW support (`
 
 ```text
 exl3_v5/
-  exl3_v5_patch.py              # Self-contained drop-in patch for ExLlamaV3 1.7.4
+  exl3_v5_patch.py              # Self-contained drop-in patch for ExLlamaV3 1.7.4 (incl. exact QEP)
   convert_model_v5.py           # CLI entrypoint with EXL3-v5 enabled
+  build_nariq_cal.py            # NariQ mixed calibration builder (FS-BoN 55% + stock 40% + random 5%)
+  measure_sensitivity.py        # BPW/VRAM verifier + measured per-tensor sensitivity knapsack
   recipes/                      # 4 Multi-BPW YAML recipes (24GB / 16GB / 12GB 256K / 12GB 360K+)
+tests/
+  test_exl3_v5_cpu.py            # CPU unit tests (QEP formula reduces SwiGLU output MSE)
 benchmarks/
   local_v45_sweep.py            # Real Qwen4 L3 lever ablation
   local_v5_combo.py             # Tilt + signs + QEP combo verification
   local_v5_dense_check.py       # Shared Expert + QSA q/k/v verification
 training/
   local_gate_g0.py              # Qwen4MoeForCausalLM transformers + PEFT Gate G0 check
+  distill_mtp_head.py           # MTP-only KL distillation fallback (only if the drift gate fires)
 eval/
   diag_mtp_longctx.py           # Live Nefon SHORT / 40K / 128K MTP + Needle diagnostic
   eval_swift_baseline.py        # Deterministic local baseline eval
+  eval_heldout_gate.py          # Zero-leakage held-out kill gate (spec_avg drop > 0.15 = HARD FAIL)
+  check_mtp_drift_bf16.py       # BF16 MTP top-1 agreement check (Base vs Merged)
 scripts/
   colab_catcher.sh              # Persistent detached Colab GPU allocation catcher
 docs/                           # Complete research blueprints & reports

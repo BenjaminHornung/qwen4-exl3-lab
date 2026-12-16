@@ -11,6 +11,10 @@ Outputs exact JSON report + kill-gate pass/fail comparison against a saved basel
 """
 import argparse, json, os, re, subprocess, sys, tempfile, time, requests
 
+# Kill-gate thresholds (a drop vs the baseline JSON is a HARD FAIL, non-zero exit)
+SPEC_AVG_HARD_FAIL = 0.15   # absolute drop in speculative accept length
+ACC_HARD_FAIL_PP = 2.0      # percentage points of held-out accuracy
+
 def fetch_rows(ds, cfg, split, n):
     r = requests.get("https://datasets-server.huggingface.co/rows",
                      params={"dataset": ds, "config": cfg, "split": split, "offset": 0, "length": n}, timeout=30)
@@ -59,6 +63,32 @@ def check_scalar(content, expected):
         return True
     nums = re.findall(r"-?\d+(?:\.\d+)?(?:/\d+)?", content.replace(",", ""))
     return exp in [norm(x) for x in nums[-3:]] if nums else False
+
+def kill_gate_verdict(summary, base):
+    """HARD FAILs (spec_avg drop > 0.15, accuracy drop > 2 pp) and soft warnings vs a baseline JSON."""
+    fails, warns = [], []
+    common = [c for c in summary if c in base]
+    if not common:
+        return ["no comparable categories in baseline JSON"], warns
+    for cat in common:
+        s, b = summary[cat], base[cat]
+        if "avg_spec" in b and "avg_spec" in s:
+            drop = b["avg_spec"] - s["avg_spec"]
+            if drop > SPEC_AVG_HARD_FAIL:
+                fails.append(f"{cat}: spec_avg {b['avg_spec']:.2f} -> {s['avg_spec']:.2f} (drop {drop:.2f} > {SPEC_AVG_HARD_FAIL})")
+            elif drop > SPEC_AVG_HARD_FAIL * 0.6:
+                warns.append(f"{cat}: spec_avg {b['avg_spec']:.2f} -> {s['avg_spec']:.2f} (drop {drop:.2f})")
+        if "acc" in b and "acc" in s:
+            da = s["acc"] - b["acc"]
+            if da < -ACC_HARD_FAIL_PP:
+                fails.append(f"{cat}: accuracy {b['acc']:.1f}% -> {s['acc']:.1f}% ({da:+.1f} pp)")
+    n = sum(summary[c].get("n", 1) for c in common)
+    o_s = sum(summary[c]["avg_spec"] * summary[c].get("n", 1) for c in common) / max(n, 1)
+    o_b = sum(base[c]["avg_spec"] * base[c].get("n", 1) for c in common) / max(n, 1)
+    if o_b - o_s > SPEC_AVG_HARD_FAIL:
+        fails.insert(0, f"overall spec_avg {o_b:.2f} -> {o_s:.2f} (drop {o_b - o_s:.2f} > {SPEC_AVG_HARD_FAIL})")
+    return fails, warns
+
 
 def main():
     ap = argparse.ArgumentParser()
@@ -137,7 +167,10 @@ def main():
     json.dump({"summary": summary, "items": results}, open(args.out, "w", encoding="utf-8"), indent=2)
     print("Saved ->", args.out, flush=True)
 
-    if args.compare and os.path.exists(args.compare):
+    if args.compare:
+        if not os.path.exists(args.compare):
+            print(f"\n !! Baseline JSON not found: {args.compare} (kill-gate verdict skipped)", flush=True)
+            return 1
         base = json.load(open(args.compare, encoding="utf-8"))["summary"]
         print("\n=== KILL-GATE DIFF vs BASELINE ===", flush=True)
         for cat, s in summary.items():
@@ -147,6 +180,17 @@ def main():
                 do = (s["avg_out"] / max(b["avg_out"], 1) - 1.0) * 100.0
                 dt = (s["avg_think"] / max(b["avg_think"], 1) - 1.0) * 100.0
                 print(f"  {cat:10s}: acc {da:+5.1f} pp | out {do:+5.1f}% | think {dt:+5.1f}% | spec {b['avg_spec']:.2f}->{s['avg_spec']:.2f}", flush=True)
+        fails, warns = kill_gate_verdict(summary, base)
+        for w in warns:
+            print(f"  [WARN] {w}", flush=True)
+        if fails:
+            print("\n=== KILL GATE: HARD FAIL ===", flush=True)
+            for f in fails:
+                print(f"  [FAIL] {f}", flush=True)
+            return 1
+        print("\n=== KILL GATE: PASS ===", flush=True)
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
