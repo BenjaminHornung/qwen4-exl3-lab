@@ -171,30 +171,34 @@ def collate_pad(batch, pad_id: int):
     }
 
 def build_device_map_pin_ple_cpu(model_id: str):
-    """Put everything on cuda:0 EXCEPT frozen 40 GiB PLE ngram_embedding, vision tower & frozen MTP (kept on CPU RAM!)."""
-    dmap = {"": 0, "model.visual": "cpu", "visual": "cpu", "mtp": "cpu", "model.mtp": "cpu"}
-    from huggingface_hub import hf_hub_download
-    try:
-        idx_p = hf_hub_download(model_id, "model.safetensors.index.json")
-        wm = json.load(open(idx_p))["weight_map"]
-        cpu_prefixes = set()
-        for k in wm.keys():
-            kl = k.lower()
-            if any(t in kl for t in ("ngram", "ple_embedding", "per_layer_token_embd", ".ple.")) or k.startswith(("model.visual.", "visual.", "mtp.", "model.mtp.")):
-                parts = k.split(".")[:-1]
-                # Add leaf module prefix AND any ple/ngram/visual/mtp ancestor prefixes so
-                # transformers 5.x fused/sharded module hierarchies are ALWAYS pinned to CPU.
-                cpu_prefixes.add(".".join(parts))
-                for i, seg in enumerate(parts):
-                    if seg.lower() in ("ple", "ple_embedding", "ngram_embedding", "visual", "mtp"):
-                        cpu_prefixes.add(".".join(parts[: i + 1]))
-        for p in sorted(cpu_prefixes):
-            dmap[p] = "cpu"
-            if p.startswith("model.language_model."):
-                dmap[p.replace("model.language_model.", "model.", 1)] = "cpu"
-        print(f"[DeviceMap] Pinned PLE/visual/MTP modules to CPU RAM ({len(cpu_prefixes)} unique prefixes)", flush=True)
-    except Exception as e:
-        print(f"[DeviceMap] Warning: could not inspect index ({e}), falling back to default cuda:0 + visual cpu", flush=True)
+    """Explicit GPU device_map that leaves the 38 GiB PLE ngram_embedding subtree on CPU.
+
+    transformers 5.27 Qwen4Moe concatenates the 128 checkpoint ngram shards into ONE
+    `model.layers.1.ple.ple_embedding.ngram_embedding.weight` parameter (38.15 GiB).
+    Accelerate turns a `{"": 0}` root entry into a place_submodules=True hook that pulls
+    every parameter onto CUDA (OOM on a 95 GiB G4!), and a `"cpu"` offload entry would
+    load it back to CUDA at each forward. So we omit the PLE subtree from the map
+    entirely (unmatched params/buffers default to CPU and get no accelerate hook) and map
+    every other param/buffer-owning module explicitly to GPU 0 -> dispatch_model sees a
+    single device and installs no hooks at all.
+    """
+    from transformers import AutoConfig, AutoModelForCausalLM
+    cfg = AutoConfig.from_pretrained(model_id)
+    with torch.device("meta"):
+        skeleton = AutoModelForCausalLM.from_config(cfg)
+    owners = {n.rsplit(".", 1)[0] for n, _ in skeleton.named_parameters() if "." in n}
+    owners |= {n.rsplit(".", 1)[0] for n, _ in skeleton.named_buffers() if "." in n}
+    cpu_roots = ("model.layers.1.ple",)
+    dmap = {}
+    for mod in sorted(owners):
+        if any(mod == r or mod.startswith(r + ".") for r in cpu_roots):
+            continue
+        dmap[mod] = 0
+    print(
+        f"[DeviceMap] Explicit GPU map for {len(dmap)} modules; PLE subtree kept on CPU "
+        f"(no hooks, single-device dispatch skipped)",
+        flush=True,
+    )
     return dmap
 
 def _eval_val_loss(model, val_dl) -> float:
