@@ -171,31 +171,38 @@ def collate_pad(batch, pad_id: int):
     }
 
 def build_device_map_pin_ple_cpu(model_id: str):
-    """Explicit GPU device_map that leaves the 38 GiB PLE ngram_embedding subtree on CPU.
+    """Explicit GPU device_map that keeps ONLY the 38 GiB ngram_embedding weight on CPU.
 
     transformers 5.27 Qwen4Moe concatenates the 128 checkpoint ngram shards into ONE
-    `model.layers.1.ple.ple_embedding.ngram_embedding.weight` parameter (38.15 GiB).
+    `model.layers.1.ple.ple_embedding.ngram_embedding.weight` parameter (38.15 GiB), and
+    its forward explicitly round-trips ids/results to the embedding weight's device.
     Accelerate turns a `{"": 0}` root entry into a place_submodules=True hook that pulls
-    every parameter onto CUDA (OOM on a 95 GiB G4!), and a `"cpu"` offload entry would
-    load it back to CUDA at each forward. So we omit the PLE subtree from the map
-    entirely (unmatched params/buffers default to CPU and get no accelerate hook) and map
-    every other param/buffer-owning module explicitly to GPU 0 -> dispatch_model sees a
-    single device and installs no hooks at all.
+    every parameter onto CUDA (OOM on a 95 GiB G4!). So we omit only the ngram_embedding
+    module (unmatched -> default CPU, no accelerate hook) and map every other param- and
+    buffer-owning module explicitly to GPU 0 -> dispatch_model sees a single device and
+    installs no hooks at all. The small PLE buffers must be GPU-resident (the ngram mixer
+    does torch.remainder on GPU activations), so they are pinned by exact param-name keys
+    (a module-key for `...ple_embedding` would regex-prefix-match the huge child weight).
     """
     from transformers import AutoConfig, AutoModelForCausalLM
     cfg = AutoConfig.from_pretrained(model_id)
     with torch.device("meta"):
         skeleton = AutoModelForCausalLM.from_config(cfg)
-    owners = {n.rsplit(".", 1)[0] for n, _ in skeleton.named_parameters() if "." in n}
-    owners |= {n.rsplit(".", 1)[0] for n, _ in skeleton.named_buffers() if "." in n}
-    cpu_roots = ("model.layers.1.ple",)
+    params = [n for n, _ in skeleton.named_parameters() if "." in n]
+    buffers = [n for n, _ in skeleton.named_buffers() if "." in n]
+    owners = {n.rsplit(".", 1)[0] for n in params} | {n.rsplit(".", 1)[0] for n in buffers}
+    ple_embed = "model.layers.1.ple.ple_embedding"
+    ngram_mod = ple_embed + ".ngram_embedding"
     dmap = {}
     for mod in sorted(owners):
-        if any(mod == r or mod.startswith(r + ".") for r in cpu_roots):
+        if mod in (ple_embed, ngram_mod):
             continue
         dmap[mod] = 0
+    for buf in buffers:
+        if buf.startswith(ple_embed + ".") and not buf.startswith(ngram_mod + "."):
+            dmap[buf] = 0
     print(
-        f"[DeviceMap] Explicit GPU map for {len(dmap)} modules; PLE subtree kept on CPU "
+        f"[DeviceMap] Explicit GPU map for {len(dmap)} entries; only ngram_embedding stays on CPU "
         f"(no hooks, single-device dispatch skipped)",
         flush=True,
     )
@@ -275,6 +282,9 @@ def train(args):
         )
     if torch.cuda.is_available():
         print(f"[VRAM] Post-load allocated={torch.cuda.memory_allocated()/1e9:.2f} GiB reserved={torch.cuda.memory_reserved()/1e9:.2f} GiB", flush=True)
+        _n_params = sum(1 for _ in model.parameters())
+        _n_4bit = sum(1 for p in model.parameters() if type(p).__name__ == "Params4bit")
+        print(f"[Quant] Params4bit={_n_4bit}/{_n_params} | bnb_linear4bit={sum(1 for m in model.modules() if type(m).__name__.startswith('Linear4bit'))}", flush=True)
     # Lightweight kbit prep that does NOT cast the 40 GiB CPU BF16 ngram_embedding to FP32!
     for p in model.parameters():
         p.requires_grad_(False)
