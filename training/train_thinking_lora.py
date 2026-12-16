@@ -205,6 +205,15 @@ def _eval_val_loss(model, val_dl) -> float:
 
 
 def train(args):
+    from transformers import (
+        AutoTokenizer,
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+        BitsAndBytesConfig,
+        get_cosine_schedule_with_warmup,
+    )
+    from peft import LoraConfig, get_peft_model
+
     t0 = time.time()
     torch.manual_seed(args.seed)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
