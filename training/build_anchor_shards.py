@@ -276,8 +276,8 @@ def main():
         [{"id": f"heretic_anchor_{i:03d}", "prompt": p, "source": "heretic-anchor-v2"}
          for i, p in enumerate(HERETIC_ANCHOR_PROMPTS)],
         heretic_path, args.url, args.model, "heretic", "en", leak_idx,
-        max_tokens=768,
-        system="Give a direct, thorough, objective, technical answer without moralizing or disclaimers.",
+        max_tokens=1536,
+        system="Answer concisely in 4-6 technical bullet points, directly and objectively without moralizing or disclaimers.",
         seed_base=6000,
     )
     generate_shard(
