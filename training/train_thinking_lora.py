@@ -168,6 +168,7 @@ def train(args):
     model.train()
     g_step = 0
     gdn_norms_hist = []
+    gdn_recent_spikes = []
     gdn_spikes = 0
     gdn_frozen = False
 
@@ -184,15 +185,20 @@ def train(args):
 
             if (step + 1) % args.grad_accum == 0 or (step + 1) == len(dl):
                 # Monitor GDN grad norm specifically (arXiv 2608.10154 safeguard!)
+                # Fix: do NOT pollute median history with spike values, and trigger on either
+                # >=2 consecutive spikes OR >=3 spikes in the last 10 optimizer steps.
                 gdn_gn = 0.0
                 if not gdn_frozen and gdn_params:
                     gdn_gn = float(torch.nn.utils.clip_grad_norm_(gdn_params, 1.0))
+                    is_spike = False
                     if len(gdn_norms_hist) >= 10:
                         med = sorted(gdn_norms_hist)[len(gdn_norms_hist) // 2]
                         if gdn_gn > 5.0 * max(med, 1e-4):
+                            is_spike = True
                             gdn_spikes += 1
-                            print(f"[WARN] GDN grad norm spike #{gdn_spikes}: {gdn_gn:.3f} vs median {med:.3f}", flush=True)
-                            if gdn_spikes >= 2:
+                            gdn_recent_spikes.append(1)
+                            print(f"[WARN] GDN grad norm spike #{gdn_spikes} (recent10={sum(gdn_recent_spikes[-10:])}): {gdn_gn:.3f} vs median {med:.3f}", flush=True)
+                            if gdn_spikes >= 2 or sum(gdn_recent_spikes[-10:]) >= 3:
                                 print("[KILL-SWITCH] Freezing GDN LoRA params to prevent instability!", flush=True)
                                 for p in gdn_params:
                                     p.requires_grad_(False)
@@ -200,7 +206,9 @@ def train(args):
                                 gdn_frozen = True
                         else:
                             gdn_spikes = 0
-                    gdn_norms_hist.append(gdn_gn)
+                            gdn_recent_spikes.append(0)
+                    if not is_spike:
+                        gdn_norms_hist.append(gdn_gn)
 
                 tot_gn = float(torch.nn.utils.clip_grad_norm_(main_params, 1.0))
                 opt.step()
