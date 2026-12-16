@@ -63,6 +63,11 @@ def main():
         ("gdn0x_r64",  "--gdn-lr-mult 0.0 --rank 64 --alpha 24 --use-rslora"),
     ]
 
+    only = [a for a in os.environ.get("C1_ARMS", "").split(",") if a]
+    if only:
+        arms = [a for a in arms if a[0] in only]
+        print(f"[C1] C1_ARMS filter -> {[a[0] for a in arms]}", flush=True)
+
     summary = {"dataset": data_file, "arms": {}}
     for name, extra in arms:
         out_dir = f"/tmp/c1_pilot_{name}"
@@ -79,6 +84,17 @@ def main():
         run(cmd)
         with open(os.path.join(out_dir, "train_metrics.json"), encoding="utf-8") as mf:
             summary["arms"][name] = json.load(mf)
+
+    # Merge metrics of arms finished in earlier sessions (already on HF).
+    for prev in ("gdn0x_r32", "gdn04x_r32", "gdn0x_r64"):
+        if prev in summary["arms"]:
+            continue
+        try:
+            p = hf_hub_download(repo_id=hf_repo, filename=f"{prev}/train_metrics.json", token=tok)
+            with open(p, encoding="utf-8") as mf:
+                summary["arms"][prev] = json.load(mf)
+        except Exception as e:
+            print(f"[C1] no earlier metrics for {prev}: {e}", flush=True)
 
     summary_path = "/tmp/c1_pilot_summary.json"
     with open(summary_path, "w", encoding="utf-8") as f:
