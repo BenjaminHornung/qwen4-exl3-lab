@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Colab G4/A100 Runner for Phase C1 Mini-Pilot:
-A/B/C comparison of (1) GDN=0x + rsLoRA, (2) GDN=0.4x + rsLoRA, (3) GDN=0x + MoE-Sieve 12.5% + rsLoRA
-over 1 epoch (59 optimizer steps, 10% deterministic validation split) on our 1,056-row verified FS-BoN dataset.
-Streams live stdout/stderr, uploads all 3 adapters + summary JSON to private HF repo, and exits cleanly!"""
+"""Colab Persistent-GPU Runner for Phase C1 Mini-Pilot:
+A/B/C comparison on Swift-Qwen4-35B-A3B-Uncensored-Heretic (Qwen4Moe):
+  1. gdn0x_r32  : GDN=0x, QSA + Shared Expert (r=32, alpha=16, rsLoRA, lr=5e-5)
+  2. gdn04x_r32 : GDN=0.4x, QSA + Shared Expert + GDN (r=32, alpha=16, rsLoRA, lr=5e-5)
+  3. gdn0x_r64  : GDN=0x, QSA + Shared Expert higher rank (r=64, alpha=24, rsLoRA, lr=5e-5)
+over 1 epoch (60 optimizer steps, deterministic 10% validation split) with live streaming logs.
+Designed for persistent `colab new -s qwen4-gpu` sessions: does NOT terminate the VM on exit!"""
 import json, os, subprocess, sys, time
 
 
@@ -27,29 +30,40 @@ def main():
     if not os.path.isdir("/tmp/qwen4-exl3-lab"):
         run("git clone --depth 1 https://github.com/BenjaminHornung/qwen4-exl3-lab.git /tmp/qwen4-exl3-lab")
     else:
-        run("git -C /tmp/qwen4-exl3-lab pull --ff-only")
+        run("git -C /tmp/qwen4-exl3-lab fetch --depth 1 origin main && git -C /tmp/qwen4-exl3-lab reset --hard origin/main")
 
     from huggingface_hub import HfApi, hf_hub_download
     tok = os.environ.get("HF_TOKEN")
     if not tok:
         raise RuntimeError("HF_TOKEN env var is required!")
 
-    data_path = hf_hub_download(
-        repo_id="hdbenni/qwen4-exl3-lab-assets",
-        filename="tier1_fsbon_dataset.jsonl",
-        repo_type="dataset",
-        token=tok,
-    )
-    print(f"[C1] Downloaded dataset -> {data_path}", flush=True)
+    # Prefer the Phase L2b balanced safe mix if uploaded; fall back to tier1_fsbon_dataset.jsonl
+    data_file = "tier1_v2_safe_mix.jsonl"
+    try:
+        data_path = hf_hub_download(
+            repo_id="hdbenni/qwen4-exl3-lab-assets",
+            filename=data_file,
+            repo_type="dataset",
+            token=tok,
+        )
+    except Exception:
+        data_file = "tier1_fsbon_dataset.jsonl"
+        data_path = hf_hub_download(
+            repo_id="hdbenni/qwen4-exl3-lab-assets",
+            filename=data_file,
+            repo_type="dataset",
+            token=tok,
+        )
+    print(f"[C1] Downloaded dataset ({data_file}) -> {data_path}", flush=True)
 
     hf_repo = "hdbenni/swift-qwen4-c1-pilots-private"
     arms = [
-        ("gdn0x_rslora",       "--gdn-lr-mult 0.0 --moe-sieve-frac 0.0 --use-rslora"),
-        ("gdn04x_rslora",      "--gdn-lr-mult 0.4 --moe-sieve-frac 0.0 --use-rslora"),
-        ("gdn0x_sieve125",     "--gdn-lr-mult 0.0 --moe-sieve-frac 0.125 --use-rslora"),
+        ("gdn0x_r32",  "--gdn-lr-mult 0.0 --rank 32 --alpha 16 --use-rslora"),
+        ("gdn04x_r32", "--gdn-lr-mult 0.4 --rank 32 --alpha 16 --use-rslora"),
+        ("gdn0x_r64",  "--gdn-lr-mult 0.0 --rank 64 --alpha 24 --use-rslora"),
     ]
 
-    summary = {}
+    summary = {"dataset": data_file, "arms": {}}
     for name, extra in arms:
         out_dir = f"/tmp/c1_pilot_{name}"
         print(f"\n================ C1 ARM: {name} ================", flush=True)
@@ -58,13 +72,13 @@ def main():
             f"--model OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic "
             f"--data {data_path} "
             f"--out-dir {out_dir} "
-            f"--rank 32 --alpha 16 --lr 5e-5 --epochs 1 --max-steps 60 --val-frac 0.1 --seed 42 "
+            f"--lr 5e-5 --epochs 1 --max-steps 60 --val-frac 0.1 --seed 42 "
             f"--batch-size 1 --grad-accum 16 --max-len 4096 --save-every 0 "
             f"--hf-repo {hf_repo} --hf-subdir {name} {extra}"
         )
         run(cmd)
         with open(os.path.join(out_dir, "train_metrics.json"), encoding="utf-8") as mf:
-            summary[name] = json.load(mf)
+            summary["arms"][name] = json.load(mf)
 
     summary_path = "/tmp/c1_pilot_summary.json"
     with open(summary_path, "w", encoding="utf-8") as f:
@@ -80,7 +94,7 @@ def main():
         repo_id=hf_repo,
         commit_message="Upload C1 Mini-Pilot A/B/C summary",
     )
-    print(f"[C1] C1_PILOT_COMPLETE in {(time.time()-t0)/60:.1f} min!", flush=True)
+    print(f"[C1] C1_PILOT_COMPLETE in {(time.time()-t0)/60:.1f} min! (Session kept alive for C2..C7)", flush=True)
 
 
 if __name__ == "__main__":

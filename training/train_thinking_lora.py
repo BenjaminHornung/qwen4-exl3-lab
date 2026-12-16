@@ -171,22 +171,28 @@ def collate_pad(batch, pad_id: int):
     }
 
 def build_device_map_pin_ple_cpu(model_id: str):
-    """Put everything on cuda:0 EXCEPT frozen 40 GiB PLE ngram_embedding & vision tower (kept on CPU RAM!)."""
-    dmap = {"": 0, "model.visual": "cpu", "visual": "cpu"}
+    """Put everything on cuda:0 EXCEPT frozen 40 GiB PLE ngram_embedding, vision tower & frozen MTP (kept on CPU RAM!)."""
+    dmap = {"": 0, "model.visual": "cpu", "visual": "cpu", "mtp": "cpu", "model.mtp": "cpu"}
     from huggingface_hub import hf_hub_download
     try:
         idx_p = hf_hub_download(model_id, "model.safetensors.index.json")
         wm = json.load(open(idx_p))["weight_map"]
-        ple_prefixes = sorted({
-            ".".join(k.split(".")[:-1])
-            for k in wm.keys()
-            if "ngram" in k.lower() or "per_layer_token_embd" in k.lower() or k.startswith("model.visual.") or k.startswith("visual.")
-        })
-        for p in ple_prefixes:
-            p_clean = p.replace("model.language_model.", "model.")
+        cpu_prefixes = set()
+        for k in wm.keys():
+            kl = k.lower()
+            if any(t in kl for t in ("ngram", "ple_embedding", "per_layer_token_embd", ".ple.")) or k.startswith(("model.visual.", "visual.", "mtp.", "model.mtp.")):
+                parts = k.split(".")[:-1]
+                # Add leaf module prefix AND any ple/ngram/visual/mtp ancestor prefixes so
+                # transformers 5.x fused/sharded module hierarchies are ALWAYS pinned to CPU.
+                cpu_prefixes.add(".".join(parts))
+                for i, seg in enumerate(parts):
+                    if seg.lower() in ("ple", "ple_embedding", "ngram_embedding", "visual", "mtp"):
+                        cpu_prefixes.add(".".join(parts[: i + 1]))
+        for p in sorted(cpu_prefixes):
             dmap[p] = "cpu"
-            dmap[p_clean] = "cpu"
-        print(f"[DeviceMap] Pinned PLE/visual modules to CPU RAM ({len(ple_prefixes)} prefixes)", flush=True)
+            if p.startswith("model.language_model."):
+                dmap[p.replace("model.language_model.", "model.", 1)] = "cpu"
+        print(f"[DeviceMap] Pinned PLE/visual/MTP modules to CPU RAM ({len(cpu_prefixes)} unique prefixes)", flush=True)
     except Exception as e:
         print(f"[DeviceMap] Warning: could not inspect index ({e}), falling back to default cuda:0 + visual cpu", flush=True)
     return dmap
@@ -237,16 +243,17 @@ def train(args):
         dl = DataLoader(ds, batch_size=args.batch_size, shuffle=True,
                         collate_fn=lambda b: collate_pad(b, tokenizer.pad_token_id))
 
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     bnb_cfg = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=torch.bfloat16,
         llm_int8_enable_fp32_cpu_offload=True,
-        llm_int8_skip_modules=["ngram_embedding", "lm_head", "embed_tokens", "mlp.gate", "visual"],
+        llm_int8_skip_modules=["ngram_embedding", "ple_embedding", "ple", "lm_head", "embed_tokens", "mlp.gate", "visual", "mtp"],
     )
     dmap = build_device_map_pin_ple_cpu(args.model)
-    print(f"[Train] Loading {args.model} in 4-bit NF4 (PLE+visual pinned to CPU RAM)...", flush=True)
+    print(f"[Train] Loading {args.model} in 4-bit NF4 (PLE+visual+MTP pinned to CPU RAM)...", flush=True)
     try:
         model = AutoModelForCausalLM.from_pretrained(
             args.model,
@@ -262,6 +269,8 @@ def train(args):
             device_map=dmap,
             dtype=torch.bfloat16,
         )
+    if torch.cuda.is_available():
+        print(f"[VRAM] Post-load allocated={torch.cuda.memory_allocated()/1e9:.2f} GiB reserved={torch.cuda.memory_reserved()/1e9:.2f} GiB", flush=True)
     # Lightweight kbit prep that does NOT cast the 40 GiB CPU BF16 ngram_embedding to FP32!
     for p in model.parameters():
         p.requires_grad_(False)
@@ -292,14 +301,18 @@ def train(args):
     model = get_peft_model(model, lcfg)
 
     # Separate param groups: 1.0x LR for QSA + Shared Expert, 0.4x LR for GDN in_proj_qkv/out_proj!
-    main_params, gdn_params = [], []
+    main_params, gdn_params, matched_names = [], [], []
     for n, p in model.named_parameters():
         if not p.requires_grad:
             continue
+        matched_names.append(n)
         if "linear_attn." in n:
             gdn_params.append(p)
         else:
             main_params.append(p)
+    if not main_params and not gdn_params:
+        raise RuntimeError(f"Zero trainable LoRA params matched regex={target_modules!r}!")
+    print(f"[Train] Matched {len(matched_names)} LoRA tensors (sample: {matched_names[:4]})", flush=True)
     gdn_desc = "excluded (GDN=0x)" if args.gdn_lr_mult == 0 else f"lr={args.lr * args.gdn_lr_mult:.1e}"
     print(
         f"[Train] Trainable params: main(QSA+Shared)={sum(p.numel() for p in main_params)/1e6:.2f}M (lr={args.lr}), "
