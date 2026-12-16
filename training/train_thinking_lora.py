@@ -117,14 +117,13 @@ class FsBonSftDataset(Dataset):
             content = (content or "").strip()
             if not prompt or not content:
                 continue
-            # Match native Qwen4 thinking template cleanly: <think>\n...\n</think>\n\n...
-            if reasoning:
-                assistant_text = f"<think>\n{reasoning}\n</think>\n\n{content}"
-            else:
-                assistant_text = f"<think>\n\n</think>\n\n{content}"
-
+            # Qwen4's renderer (encoding_qwen4.py) builds the think block ONLY from
+            # `reasoning_content` (tight `<think>R</think>content`, special tokens). Inline
+            # "<think>" text in `content` would be rendered as an empty think block followed by
+            # plain-text tags (bug in C1 pilot runs before this fix).
             prompt_msgs = [{"role": "user", "content": prompt}]
-            full_msgs = [{"role": "user", "content": prompt}, {"role": "assistant", "content": assistant_text}]
+            full_msgs = [{"role": "user", "content": prompt},
+                         {"role": "assistant", "content": content, "reasoning_content": reasoning}]
 
             p_ids = tokenizer.apply_chat_template(prompt_msgs, tokenize=True, add_generation_prompt=True)
             f_ids = tokenizer.apply_chat_template(full_msgs, tokenize=True, add_generation_prompt=False)
@@ -144,6 +143,11 @@ class FsBonSftDataset(Dataset):
             f_ids = list(f_ids)
             if len(f_ids) > max_len or len(f_ids) <= len(p_ids) + 2:
                 continue
+            if f_ids[:len(p_ids)] != p_ids:
+                raise RuntimeError("chat template prefix mismatch: generation prompt is not a prefix of the full turn")
+            if not self.samples:
+                tail = tokenizer.decode(f_ids[len(p_ids) - 3:len(p_ids) + 40])
+                print(f"[Dataset] format check (first sample, around assistant start): {tail!r}", flush=True)
             labels = [-100] * len(p_ids) + f_ids[len(p_ids):]
             self.samples.append((f_ids, labels))
         print(f"[Dataset] Loaded {len(self.samples)} valid samples (from {len(raw)} raw rows, max_len={max_len})", flush=True)

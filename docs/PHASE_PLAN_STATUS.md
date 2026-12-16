@@ -17,5 +17,13 @@ Colab runs go through `scripts/colab_job_driver.sh` (detached, auto-reattach, NO
 | C7 | GEMQ E2E-QP (scales + router) + stage-2 soft-MTP for 2.05 & 1.80 | OPEN | |
 | C8 | Final verification, HF uploads, upstream PR pr-multi-bpw (+ overthink-penalty), NefonProdServer upgrade | OPEN | Production upgrade only with approval |
 
+## Blockers / findings
+- 16.12. ~22:40: nefon (`load_peft_lora`) applies only QSA `self_attn.{q,k,v,o}_proj` LoRA. The shared-expert LoRA
+  (~53% of the delta in gdn0x_r32) is silently dropped, so a local gate would be invalid. Kill gates and C3 rollouts
+  therefore run on Colab (`scripts/colab_run_gate.py`, base measured on the same server).
+  Local scripts `scripts/local_gate_eval.sh` / `prepare_nefon_lora.py` (refuse partial adapters unless `ALLOW_PARTIAL=1`).
+- Local gate would require stopping the idle nolora server on 4461. Permission for that was denied, so it needs the user's approval.
+- Long term (C8): nefon shared-expert LoRA hook, or deliver merged (C5) instead of a runtime LoRA.
+
 Note on C1: the original plan said "GDN 0x / 0.4x / MoE-Sieve 12.5 %, 200 steps". Implemented as
 0x-r32 / 0.4x-r32 / 0x-r64, 60 steps each (`scripts/colab_run_c1_pilot.py`).
