@@ -24,7 +24,7 @@ def main():
     run("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader")
     run("free -h && df -h / /tmp")
 
-    run("pip install -q --upgrade 'transformers>=5.26.0' peft bitsandbytes accelerate huggingface_hub safetensors sentencepiece tiktoken")
+    run("pip install -q --upgrade 'transformers>=5.26.0' peft bitsandbytes accelerate huggingface_hub safetensors sentencepiece tiktoken xgrammar")
     run("python3 -c 'import transformers, peft, bitsandbytes, torch; print(\"VERSIONS:\", torch.__version__, transformers.__version__, peft.__version__)'")
 
     if not os.path.isdir("/tmp/qwen4-exl3-lab"):
