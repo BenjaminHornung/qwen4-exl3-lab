@@ -2,6 +2,8 @@
 # Target: ~8.0 GiB VRAM weights (Host embed + Host PLE) -> leaves ~2.6-3.0 GiB free for 360K+ KV & Windows desktop!
 # MTP: ALWAYS pass `-mb 4` (4-bit MTP head). lm_head: 6-bit (`head_bits`).
 # - Dense GDN: 4-bit, QSA + Shared Expert: 5-bit, Head: 6-bit, MTP: 4-bit
+# - Heretic 44-tensor protection: the 16 non-QSA linear_attn.out_proj (L18-L38) are pinned
+#   6-bit (+~32 MB) -> every Heretic-modified tensor stays >= 5-6 bpw.
 # - Edge layers L0-L2 & L37-L39 down_proj: 3-bit; all other down_proj: 2-bit
 # - Middle layers L9-L30 gate_proj & up_proj: 1-bit (exploits Nefon K=1 Zero-LDS decoder!)
 # Checked by: python exl3_v5/measure_sensitivity.py --check-recipes
@@ -62,4 +64,20 @@ tensors:
   "*.layers.39.mlp.experts.*.down_proj": 3
   "*.shared_expert.*": 5
   "*.linear_attn.*": 4
+  "*.layers.18.linear_attn.out_proj": 6
+  "*.layers.20.linear_attn.out_proj": 6
+  "*.layers.21.linear_attn.out_proj": 6
+  "*.layers.22.linear_attn.out_proj": 6
+  "*.layers.24.linear_attn.out_proj": 6
+  "*.layers.25.linear_attn.out_proj": 6
+  "*.layers.26.linear_attn.out_proj": 6
+  "*.layers.28.linear_attn.out_proj": 6
+  "*.layers.29.linear_attn.out_proj": 6
+  "*.layers.30.linear_attn.out_proj": 6
+  "*.layers.32.linear_attn.out_proj": 6
+  "*.layers.33.linear_attn.out_proj": 6
+  "*.layers.34.linear_attn.out_proj": 6
+  "*.layers.36.linear_attn.out_proj": 6
+  "*.layers.37.linear_attn.out_proj": 6
+  "*.layers.38.linear_attn.out_proj": 6
   "*.self_attn.*": 5

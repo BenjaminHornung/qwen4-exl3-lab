@@ -21,6 +21,11 @@ Two modes
    channel and one fp16 ``svh`` per output channel, i.e.
    ``K + 16 * (in + out) / (in * out)`` bits/weight.
 
+Fixed-route measurement (``--fixed-route``, default on) freezes the BF16 router's
+top-K choices once per layer on the calibration inputs, so an expert's measured
+sensitivity is weighted by the routing mass it actually receives; fragile routing
+flips are never double-counted.  The 44 Heretic-modified tensors
+(``HERETIC_44_TENSORS``) keep a hard bit floor in every emitted measured recipe.
 2. ``--measure`` (GPU, ~3-8 CU on Colab)
 
    Loads the merged BF16 model, captures per-family input Hessians on a bounded
@@ -37,6 +42,7 @@ Usage
     python exl3_v5/measure_sensitivity.py --check-recipes
     python exl3_v5/measure_sensitivity.py --measure --model-dir /path/to/merged_bf16 \
         --cal-data nariq_cal_qwen4.safetensors --targets 2.05 1.80
+    # --measure freezes the BF16 router top-K masks by default; --no-fixed-route disables it.
 """
 from __future__ import annotations
 
@@ -70,6 +76,26 @@ KV_BYTES_PER_TOKEN = 13.65 * (1 << 20) / 4096  # kvarn-k4v2: 13.65 MiB per 4K ch
 def _overhead_bpw(k: int, n: int) -> float:
     """EXL3 scale overhead in bits/weight: fp16 suh (k) + fp16 svh (n) per k*n weights."""
     return 16.0 * (k + n) / max(k * n, 1)
+
+
+# ---------------------------------------------------------------------------
+# Heretic 44-tensor protection (arXiv:2612.20436)
+# ---------------------------------------------------------------------------
+# Swift-Qwen4-35B-A3B-Uncensored-Heretic modifies exactly 44 tensors, all in
+# layers 18-39 (see the model's NOTICE.txt).  A bit floor keeps every modified
+# tensor at >= 5-6 bpw for only ~+32 MB, so refusal-direction edits survive
+# quantization.
+HERETIC_FLOORS = {
+    "mlp.shared_expert.down_proj": (tuple(range(18, 40)), 5),
+    "self_attn.o_proj": ((19, 23, 27, 31, 35, 39), 5),
+    "linear_attn.out_proj": ((18, 20, 21, 22, 24, 25, 26, 28, 29, 30, 32, 33, 34, 36, 37, 38), 6),
+}
+HERETIC_44_TENSORS = tuple(
+    (f"layers.{layer}.{suffix}", floor)
+    for suffix, (layers, floor) in HERETIC_FLOORS.items()
+    for layer in layers
+)
+HERETIC_RECIPES = ("rtx4070s_2bpw_256k.yaml", "rtx4070s_1p8bpw_360k.yaml")
 
 
 
@@ -122,7 +148,8 @@ def family_entries():
     """(name, numel, kind, shape) for every trunk tensor family.
 
     Routed experts are expanded per layer/projection (overhead is exact); dense
-    families are lumped with a representative 0.04 bpw scale overhead.
+    families are lumped with a representative 0.04 bpw scale overhead (except
+    ``linear_attn.out_proj``, kept exact so Heretic bit floors are costed).
     """
     s = MODEL_SPEC
     L, E, Hh, I = s["layers"], s["experts"], s["hidden"], s["expert_interm"]
@@ -132,7 +159,9 @@ def family_entries():
             entries.append((f"model.layers.{l}.mlp.experts.*.{proj}", E * Hh * I, "routed", (Hh, I)))
         entries.append((f"model.layers.{l}.mlp.experts.*.down_proj", E * I * Hh, "routed", (I, Hh)))
         entries.append((f"model.layers.{l}.mlp.shared_expert.*", s["shared_params"] / L, "shared", None))
-        entries.append((f"model.layers.{l}.linear_attn.*", s["gdn_params"] / L, "gdn", None))
+        # out_proj is split out so per-tensor Heretic pins are costed exactly.
+        entries.append((f"model.layers.{l}.linear_attn.out_proj", Hh * Hh, "gdn", None))
+        entries.append((f"model.layers.{l}.linear_attn.*", s["gdn_params"] / L - Hh * Hh, "gdn", None))
         entries.append((f"model.layers.{l}.self_attn.*", s["qsa_params"] / L, "qsa", None))
     return entries
 
@@ -146,6 +175,23 @@ def resolve_bits(recipe: dict, key: str, default: float = 4.0) -> float:
             bits = b
     return bits
 
+
+
+def heretic_floor(tensor_name: str) -> int | None:
+    """Minimum bpw for a Heretic-modified tensor (None if it is not one of the 44)."""
+    for suffix, floor in HERETIC_44_TENSORS:
+        if tensor_name.endswith(suffix):
+            return floor
+    return None
+
+
+def enforce_heretic_floors(tensors: list[tuple[str, float]]) -> list[tuple[str, float]]:
+    """Pin the 44 Heretic tensors at >= their floor (``resolve_bits`` is last-match-wins)."""
+    out = list(tensors)
+    for name, floor in HERETIC_44_TENSORS:
+        if resolve_bits({"tensors": out}, f"model.{name}") < floor:
+            out.append((f"*.{name}", float(floor)))
+    return out
 
 def trunk_bpw(recipe: dict, verbose: bool = False, with_overhead: bool = True):
     total_numel = 0.0
@@ -296,6 +342,33 @@ def _load_cal_rows(path: str, rows: int, cols: int):
     return out
 
 
+
+def fixed_route_expert_shares(router_logits, top_k: int = 8):
+    """Routing mass per expert of a frozen BF16 top-K route (arXiv:2612.20436).
+
+    Each token contributes its top-K softmax probability to exactly the K experts
+    the BF16 router selected, so an expert whose selection flips under
+    quantization cannot be counted twice.  Returns a normalised [num_experts].
+    """
+    import torch
+    logits = router_logits.detach().float().reshape(-1, router_logits.shape[-1])
+    probs = torch.softmax(logits, dim=-1)
+    k = min(int(top_k), probs.shape[-1])
+    top_p, top_i = torch.topk(probs, k, dim=-1)
+    shares = torch.zeros(probs.shape[-1], dtype=torch.float32)
+    shares.scatter_add_(0, top_i.reshape(-1), top_p.reshape(-1))
+    return shares / shares.sum().clamp_min(1e-9)
+
+
+def accumulate_router_shares(routes: dict, out, layer: int, top_k: int = 8) -> None:
+    """Fold one router forward into ``routes`` (the frozen BF16 top-K mask per layer)."""
+    import torch
+    logits = out[0] if isinstance(out, (tuple, list)) else out
+    if not isinstance(logits, torch.Tensor) or logits.shape[-1] != MODEL_SPEC["experts"]:
+        return
+    shares = fixed_route_expert_shares(logits, top_k)
+    routes[layer] = routes.get(layer, 0) + shares
+
 def measure(args) -> int:
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -323,6 +396,7 @@ def measure(args) -> int:
     captured: dict[str, int] = {}
     handles = []
 
+    routes: dict[int, torch.Tensor] = {}
     def group_of(name: str) -> str | None:
         m = re.search(r"layers\.(\d+)\.", name)
         layer = int(m.group(1)) if m else None
@@ -359,6 +433,14 @@ def measure(args) -> int:
         if isinstance(mod, torch.nn.Linear) and group_of(name) is not None:
             handles.append(mod.register_forward_hook(lambda m, i, o, n=name: hook(m, i, o, n)))
 
+    if args.fixed_route:
+        for name, mod in model.named_modules():
+            m = re.search(r"layers\.(\d+)\.mlp\.gate$", name)
+            if m:
+                handles.append(mod.register_forward_hook(
+                    lambda mo, i, o, l=int(m.group(1)): accumulate_router_shares(
+                        routes, o, l, args.router_topk)))
+
     with torch.no_grad():
         for i in range(cal.shape[0]):
             n = int((cal[i] != tok.pad_token_id).sum()) if tok.pad_token_id is not None else cal.shape[1]
@@ -368,6 +450,9 @@ def measure(args) -> int:
                 print(f"  captured {i + 1}/{cal.shape[0]} rows", flush=True)
     for h in handles:
         h.remove()
+    if args.fixed_route:
+        routes = {l: v / v.sum().clamp_min(1e-9) for l, v in routes.items()}
+        print(f"  Fixed route: frozen BF16 top-{args.router_topk} masks for {len(routes)} layers", flush=True)
     print(f"  Hessian families: {len(H)}", flush=True)
 
     # ---- proxy distortion per family and bit width -----------------------
@@ -380,6 +465,8 @@ def measure(args) -> int:
                 continue
             numel = 0
             dist: dict[int, list[float]] = {}
+            wsum = 0.0
+            shares = routes.get(l) if routes else None
             for proj in proj_names:
                 for e in range(args.experts_per_layer_sample):
                     needle = f"layers.{l}.mlp.experts.{e}.{proj}.weight"
@@ -388,10 +475,16 @@ def measure(args) -> int:
                         break
                     w = w.detach().float()
                     numel += w.numel()
+                    # Fixed-route mask: weight by the BF16 routing mass this expert
+                    # actually receives, so routing flips are never double-counted.
+                    share = float(shares[e]) if shares is not None and e < shares.numel() else 1.0
+                    if share <= 0.0:
+                        continue
+                    wsum += share
                     for K in (1, 2, 3):
-                        dist.setdefault(K, []).append(_hessian_distortion(w, H[g], K))
-            if numel:
-                groups.append((g, numel, {K: sum(v) / len(v) for K, v in dist.items()}))
+                        dist.setdefault(K, []).append(share * _hessian_distortion(w, H[g], K))
+            if numel and wsum > 0.0:
+                groups.append((g, numel, {K: sum(v) / wsum for K, v in dist.items()}))
         for fam in ("shared", "gdn", "qsa"):
             g = f"L{l}.{fam}"
             if g not in H:
@@ -456,6 +549,7 @@ def measure(args) -> int:
             vals = [bits[g] for g in bits if g.endswith("." + fam)]
             if vals:
                 tensors.append((pat, Counter(vals).most_common(1)[0][0]))
+        tensors = enforce_heretic_floors(tensors)
         r = {"target_bpw": target, "head_bits": 6, "mtp_bits": 4, "tensors": tensors}
         actual, _ = trunk_bpw(r)
         path = os.path.join(args.out_dir, fname)
@@ -478,6 +572,9 @@ def main():
     ap.add_argument("--cal-cols", type=int, default=4096)
     ap.add_argument("--cal-tokens", type=int, default=8192, help="max tokens per Hessian family")
     ap.add_argument("--experts-per-layer-sample", type=int, default=4)
+    ap.add_argument("--fixed-route", action=argparse.BooleanOptionalAction, default=True,
+                    help="freeze the BF16 router top-K masks once per layer (arXiv:2612.20436)")
+    ap.add_argument("--router-topk", type=int, default=8)
     ap.add_argument("--targets", nargs="+", default=["2.05", "1.80"])
     ap.add_argument("--out-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "recipes"))
     args = ap.parse_args()

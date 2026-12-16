@@ -77,6 +77,7 @@ DENY_DATASETS = {
     "Mathoctopus/MGSM8KInstruct_Cross",
     "8Fai/Mathbench-German",
     "hendrycks/competition_math",
+    "ellamind/grips",  # GRIPS is HELD OUT -> never train on it
 }
 
 LEAK_PATTERNS = [re.compile(p) for p in (
@@ -664,6 +665,52 @@ def length_gated_reward(r_acc, n_tokens, len_ref=512, lambda_len=0.2):
     return float(r_acc) * (1.0 + lambda_len * bonus), bonus
 
 
+
+ABANDON_MARKERS = ("Wait, let's start over", "Actually, forget that", "Alternatively, let me try")
+
+
+def _ngram_repetition(tokens, n=4, window=100):
+    """Max fraction of repeated n-grams over a sliding window (DASH S1 overlap)."""
+    if len(tokens) < n:
+        return 0.0
+    best, step = 0.0, max(window // 4, 1)
+    for start in range(0, max(len(tokens) - window, 0) + 1, step):
+        chunk = tokens[start:start + window]
+        grams = [tuple(chunk[i:i + n]) for i in range(len(chunk) - n + 1)]
+        if grams:
+            best = max(best, 1.0 - len(set(grams)) / len(grams))
+    return best
+
+
+def compute_dash_signals(text, group_lengths, group_correct=None, own_index=None):
+    """DASH zero-cost tail signals from text that was generated anyway (arXiv:2607.00482).
+
+    S1: 4-gram repetition overlap over a 100-token sliding window (> 0.4 = loop).
+    S3: abandonment / strategy-switch marker.
+    S6: group-internal length z-score > 2.0, ASYMMETRIC: it only fires when another
+        rollout of the same group was shorter AND correct, so a genuinely hard
+        problem (nobody solved it) is never punished.
+    """
+    s1 = _ngram_repetition(str(text).split(), n=4, window=100)
+    low = str(text).lower()
+    s3 = 1.0 if any(marker.lower() in low for marker in ABANDON_MARKERS) else 0.0
+    s6 = 0.0
+    lengths = [float(x) for x in (group_lengths or [])]
+    if len(lengths) > 1 and own_index is not None and 0 <= own_index < len(lengths):
+        own = lengths[own_index]
+        mean = sum(lengths) / len(lengths)
+        std = (sum((x - mean) ** 2 for x in lengths) / len(lengths)) ** 0.5
+        z = (own - mean) / max(std, 1e-6)
+        shorter_correct = (
+            group_correct is not None and len(group_correct) == len(lengths)
+            and any(lengths[j] < own and bool(group_correct[j])
+                    for j in range(len(lengths)) if j != own_index)
+        )
+        if z > 2.0 and shorter_correct:
+            s6 = z
+    penalty = 0.1 * ((s1 > 0.4) + (s3 > 0) + (s6 > 2.0))
+    return {"S1": s1, "S3": s3, "S6": s6, "penalty": float(penalty)}
+
 def compute_reward(example, response, n_tokens, len_ref=512, lambda_len=0.2):
     r_acc, detail = verify_response(example, response)
     reward, bonus = length_gated_reward(r_acc, n_tokens, len_ref, lambda_len)
@@ -683,10 +730,11 @@ def group_advantages(rewards, eps=1e-4):
 
 
 def grpo_pg_kl_loss(logps, ref_logps, mask, advantage, beta=0.04, clip_eps=0.2,
-                    old_logps=None, norm="token"):
+                    old_logps=None, norm="token", clip_bounds=None):
     adv = torch.as_tensor(advantage, dtype=logps.dtype, device=logps.device).view(-1, 1)
     ratio = torch.ones_like(logps) if old_logps is None else torch.exp(logps - old_logps)
-    surrogate = torch.min(ratio * adv, torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv)
+    lo, hi = (1.0 - clip_eps, 1.0 + clip_eps) if clip_bounds is None else clip_bounds
+    surrogate = torch.min(ratio * adv, torch.clamp(ratio, lo, hi) * adv)
     pg = -surrogate
     kl = torch.exp(ref_logps - logps) - (ref_logps - logps) - 1.0
     per_token = pg + beta * kl
@@ -696,6 +744,79 @@ def grpo_pg_kl_loss(logps, ref_logps, mask, advantage, beta=0.04, clip_eps=0.2,
     seq = (per_token * mask).sum(dim=-1) / mask.sum(dim=-1).clamp_min(1.0)
     return seq.mean()
 
+
+
+# --------------------------------------------------------------------------------------
+# OC-GRPO (arXiv:2607.19313): off-context ratios for zero-variance groups
+# --------------------------------------------------------------------------------------
+OC_CLIP_LO, OC_CLIP_HI = 0.2, 1.28
+
+
+def oc_grpo_ratio(logp_new, logp_old, lo: float = OC_CLIP_LO, hi: float = OC_CLIP_HI):
+    """Off-context importance ratio pi_theta(y|x) / pi_old(y|g(x)), clipped (OC-GRPO)."""
+    return torch.clamp(torch.exp(logp_new - logp_old), lo, hi)
+
+
+def build_oc_hint(example, detail):
+    """Minimal hint prompt g(x) = (x, hint) built from the failed assertion / verifier detail."""
+    info = detail.get("detail", "") if isinstance(detail, dict) else str(detail)
+    lines = [ln.strip() for ln in str(info).splitlines() if ln.strip()]
+    hint = lines[-1][:240] if lines else "the previous answer failed verification"
+    if example.get("tests"):
+        hint = f"failed test: {example['tests'][0]}\n{hint}"
+    return (example["prompt"] + "\n\nHint (your previous attempt failed):\n" + hint
+            + "\nFix the issue and answer again.")
+
+
+def response_token_logps(model, prompt_ids, resp_ids, resp_mask, pad_id):
+    """Per-response-token log-probs for a fixed prompt prefix [B,P] plus responses [B,R]."""
+    B, R = resp_ids.shape
+    P = prompt_ids.shape[1]
+    ids = torch.cat([prompt_ids.expand(B, -1), resp_ids], dim=1)
+    attn = torch.cat([torch.ones_like(prompt_ids).expand(B, -1), (resp_ids != pad_id).long()], dim=1)
+    mask = torch.zeros_like(ids)
+    mask[:, P:] = resp_mask
+    lp, m = token_logps(model, ids, attn, mask)
+    return lp[:, P - 1:P - 1 + R], m[:, P - 1:P - 1 + R]
+
+
+def oc_grpo_loss(model, tokenizer, ex, details, args, ref_name, use_adapter):
+    """OC-GRPO: re-sample a 0/G group under g(x) = (x, hint), return (loss, advantages).
+
+    Importance ratio is off-context, pi_theta(y | x) / pi_old(y | g(x)), clipped to
+    [--oc-clip-lo, --oc-clip-hi].  Returns (None, None) if the hint group has no variance.
+    """
+    hint = build_oc_hint(ex, details[0] if details else {})
+    seqs_h, prompt_len_h = generate_group(model, tokenizer, hint, args.group_size, args)
+    rewards, raccs = [], []
+    for seq in seqs_h:
+        text = tokenizer.decode(seq[prompt_len_h:], skip_special_tokens=True)
+        length = int(response_mask(seq.unsqueeze(0), prompt_len_h, tokenizer.eos_token_id).sum())
+        reward, r_acc, _ = compute_reward(ex, text, length, args.len_ref, args.lambda_len)
+        rewards.append(reward)
+        raccs.append(r_acc)
+    advs, ok = group_advantages(rewards)
+    if not ok:
+        return None, None
+    resp = seqs_h[:, prompt_len_h:]
+    resp_mask = response_mask(seqs_h, prompt_len_h, tokenizer.eos_token_id)[:, prompt_len_h:]
+    x_ids = tokenizer.apply_chat_template([{"role": "user", "content": ex["prompt"]}], tokenize=True,
+                                          add_generation_prompt=True, return_tensors="pt").to(resp.device)
+    g_ids = tokenizer.apply_chat_template([{"role": "user", "content": hint}], tokenize=True,
+                                          add_generation_prompt=True, return_tensors="pt").to(resp.device)
+    with torch.no_grad():
+        old_lp, _ = response_token_logps(model, g_ids, resp, resp_mask, tokenizer.pad_token_id)
+        if ref_name:
+            with use_adapter(model, ref_name):
+                ref_lp, _ = response_token_logps(model, x_ids, resp, resp_mask, tokenizer.pad_token_id)
+        else:
+            with model.disable_adapter():
+                ref_lp, _ = response_token_logps(model, x_ids, resp, resp_mask, tokenizer.pad_token_id)
+    new_lp, oc_mask = response_token_logps(model, x_ids, resp, resp_mask, tokenizer.pad_token_id)
+    loss = grpo_pg_kl_loss(new_lp, ref_lp, oc_mask, advs, beta=args.beta,
+                          clip_bounds=(args.oc_clip_lo, args.oc_clip_hi),
+                          old_logps=old_lp, norm=args.loss_norm)
+    return loss, advs
 
 # --------------------------------------------------------------------------------------
 # Dataset registry (verified IDs / configs / splits)
@@ -721,6 +842,15 @@ TASK_REGISTRY = {
                         kind="tool_json", limit=4000),
     "german_mc": dict(hf="LumiOpen/opengpt-x_mmlux", config="*_DE", split="validation", kind="mc",
                       limit=1531, optional=True),
+    # Newly verified non-gated HF verifier datasets (optional: an unavailable ID is skipped).
+    "math_ultradata_rl": dict(hf="openbmb/UltraData-RL-2609", config="default", split="train",
+                              kind="math", prompt="problem", answer="answer", limit=3000, optional=True),
+    "code_contests_plus": dict(hf="ByteDance-Seed/Code-Contests-Plus", config="default", split="train",
+                               kind="code_io", prompt="problem", io_tests="public_tests", limit=2000, optional=True),
+    "code_rstar": dict(hf="microsoft/rStar-Coder", config="default", split="train", kind="code_pytest",
+                       prompt="problem", tests="tests", limit=3000, optional=True),
+    "tool_toucan": dict(hf="Agent-Ark/Toucan-1.5M", config="default", split="train",
+                        kind="tool_json", limit=2000, optional=True),
 }
 
 
@@ -866,8 +996,12 @@ def load_examples(args, leak_index):
         if task not in TASK_REGISTRY:
             raise SystemExit(f"unknown task {task}; known: {sorted(TASK_REGISTRY)}")
         spec = TASK_REGISTRY[task]
-        examples.extend(load_hf_task(task, min(spec["limit"], args.max_prompts), args.seed))
-
+        try:
+            examples.extend(load_hf_task(task, min(spec["limit"], args.max_prompts), args.seed))
+        except Exception as exc:  # noqa: BLE001
+            if not spec.get("optional"):
+                raise
+            log(f"[Data] optional task {task} skipped ({type(exc).__name__}: {exc})")
     kept, stats, seen = [], Counter(), set()
     for ex in examples:
         block = ex["prompt"] + "\n" + json.dumps(
@@ -1060,37 +1194,53 @@ def train(args):
         opt.zero_grad(set_to_none=True)
         for gi, ex in enumerate(examples):
             seqs, prompt_len = generate_group(model, tokenizer, ex["prompt"], args.group_size, args)
-            rewards, raccs, details, lengths = [], [], [], []
+            texts, rewards, raccs, details, lengths = [], [], [], [], []
             for seq in seqs:
                 resp_ids = seq[prompt_len:]
                 text = tokenizer.decode(resp_ids, skip_special_tokens=True)
+                texts.append(text)
                 length = int(response_mask(seq.unsqueeze(0), prompt_len, tokenizer.eos_token_id).sum())
                 reward, r_acc, detail = compute_reward(ex, text, length, args.len_ref, args.lambda_len)
                 rewards.append(reward); raccs.append(r_acc); details.append(detail); lengths.append(length)
+            if args.dash_weight > 0 and any(raccs):
+                # DASH tail signals: asymmetric, a genuinely hard problem is never punished.
+                for i in range(len(rewards)):
+                    sig = compute_dash_signals(texts[i], lengths, group_correct=raccs, own_index=i)
+                    rewards[i] -= args.dash_weight * sig["penalty"]
             advs, ok = group_advantages(rewards)
-            if not ok:
+            oc = (None, None)
+            if not ok and args.oc_grpo and args.group_size > 1 and sum(raccs) == 0:
+                oc = oc_grpo_loss(model, tokenizer, ex, details, args, ref_name, use_adapter)
+                stats["oc_resampled"] += 1
+                if oc[0] is not None:
+                    stats["oc_improved"] += 1
+            if not ok and oc[0] is None:
                 stats["skipped_zero_advantage"] += 1
                 continue
 
-            ids = seqs
-            attn = torch.ones_like(ids)
-            attn[ids == tokenizer.pad_token_id] = 0
-            attn[:, :prompt_len] = 1
-            mask = response_mask(ids, prompt_len, tokenizer.eos_token_id)
+            if oc[0] is not None:
+                # OC-GRPO: off-context ratio pi_theta(y|x) / pi_old(y|g(x)).
+                loss, advs = oc
+            else:
+                ids = seqs
+                attn = torch.ones_like(ids)
+                attn[ids == tokenizer.pad_token_id] = 0
+                attn[:, :prompt_len] = 1
+                mask = response_mask(ids, prompt_len, tokenizer.eos_token_id)
 
-            with torch.no_grad():
-                if ref_name:
-                    with use_adapter(model, ref_name):
-                        ref_lp, ref_mask = token_logps(model, ids, attn, mask)
-                else:
-                    with model.disable_adapter():
-                        ref_lp, ref_mask = token_logps(model, ids, attn, mask)
+                with torch.no_grad():
+                    if ref_name:
+                        with use_adapter(model, ref_name):
+                            ref_lp, ref_mask = token_logps(model, ids, attn, mask)
+                    else:
+                        with model.disable_adapter():
+                            ref_lp, ref_mask = token_logps(model, ids, attn, mask)
 
-            logp, lp_mask = token_logps(model, ids, attn, mask)
-            loss = grpo_pg_kl_loss(
-                logp, ref_lp, lp_mask, advs, beta=args.beta, clip_eps=args.clip_eps,
-                old_logps=None, norm=args.loss_norm,
-            )
+                logp, lp_mask = token_logps(model, ids, attn, mask)
+                loss = grpo_pg_kl_loss(
+                    logp, ref_lp, lp_mask, advs, beta=args.beta, clip_eps=args.clip_eps,
+                    old_logps=None, norm=args.loss_norm,
+                )
             (loss / args.grad_accum).backward()
 
             stats["groups"] += 1
@@ -1130,6 +1280,7 @@ def train(args):
                     "skipped": stats["skipped_zero_advantage"],
                     "main_gn": tot_gn, "gdn_gn": gdn_gn, "lr": sched.get_last_lr()[0],
                     "elapsed_min": (time.time() - t0) / 60,
+                    "oc_resampled": stats["oc_resampled"], "oc_improved": stats["oc_improved"],
                 }
                 history.append(rec)
                 with open(metrics_path, "a", encoding="utf-8") as mf:
@@ -1221,15 +1372,43 @@ def self_test():
     assert abs(float(loss) + 1.0) < 1e-5
 
 
+    # OC-GRPO: off-context ratio pi_theta(y|x) / pi_old(y|g(x)) is clipped to [0.2, 1.28].
+    ratio = oc_grpo_ratio(torch.log(torch.tensor([2.0, 0.5, 1.0])), torch.zeros(3))
+    assert torch.allclose(ratio, torch.tensor([1.28, 0.5, 1.0]), atol=1e-5), ratio
+    hint = build_oc_hint({"prompt": "P", "tests": ["assert add(1,2)==3"]}, {"detail": "AssertionError"})
+    assert hint.startswith("P") and "assert add(1,2)==3" in hint
+    lp_flat, ones, adv = torch.zeros(2, 3), torch.ones(2, 3), torch.tensor([1.0, 1.0])
+    oc_loss = grpo_pg_kl_loss(lp_flat, lp_flat, ones, adv, old_logps=torch.full((2, 3), -3.0),
+                             clip_bounds=(OC_CLIP_LO, OC_CLIP_HI))
+    ppo_loss = grpo_pg_kl_loss(lp_flat, lp_flat, ones, adv, old_logps=torch.full((2, 3), -3.0))
+    assert float(oc_loss) < float(ppo_loss)  # ratio 20.1 clipped to 1.28 vs 1.2
+
+    # DASH: S1 loop, S3 abandonment, S6 asymmetric length signal.
+    loop_text = " ".join(["a b c d"] * 40)
+    sig = compute_dash_signals(loop_text, [100, 100], [False, False], 0)
+    assert sig["S1"] > 0.4 and sig["penalty"] > 0.0, sig
+    clean = " ".join(f"w{i}" for i in range(200))
+    assert compute_dash_signals(clean, [100, 100], [True, True], 0)["S1"] < 0.4
+    assert compute_dash_signals("Wait, let's start over and do X", [10, 10])["S3"] == 1.0
+    lens = [100.0] * 5 + [1000.0]
+    assert compute_dash_signals(clean, lens, [True] * 6, 5)["S6"] > 2.0
+    assert compute_dash_signals(clean, lens, [False] * 6, 5)["S6"] == 0.0  # hard problem: never punished
+    assert compute_dash_signals(clean, lens, [True] * 6, 0)["S6"] == 0.0  # short rollout: no penalty
+
+    # Held-out: GRIPS is on the strict deny list.
+    assert "ellamind/grips" in DENY_DATASETS
+
 def dry_run(args):
     log("=== Tier-3 GRPO DRY RUN (CPU, no model/dataset download) ===")
     self_test()
     log("[Self-test] anti-leak exact/near-dup/clean, sympy math, Python sandbox (pass/wrong/io/timeout), "
-        "tool JSON schema, length-gated reward, GRPO advantage/KL: OK")
+        "tool JSON schema, length-gated reward, GRPO advantage/KL, OC-GRPO clip, DASH S1/S3/S6: OK")
     log(f"[HeldOut] {[s['name'] for s in HELDOUT_SPECS]}")
     log(f"[Registry] {len(TASK_REGISTRY)} tasks: {', '.join(sorted(TASK_REGISTRY))}")
     log(f"[Plan] G={args.group_size} beta={args.beta} clip={args.clip_eps} lambda_len={args.lambda_len} "
         f"L_ref={args.len_ref} loss_norm={args.loss_norm} verify_timeout={args.verify_timeout}s")
+    log(f"[Plan] OC-GRPO={args.oc_grpo} clip=[{args.oc_clip_lo}, {args.oc_clip_hi}] "
+        f"DASH weight={args.dash_weight} (S1 loop, S3 abandonment, S6 asymmetric length)")
     log("[Budget] ~30-50 CU on 1x H100 80GB for G=4..6 over ~1,200-2,000 prompts; "
         "PLE 40 GiB stays on CPU (expected VRAM ~50-60 GiB)")
     log("DRY-RUN OK")
@@ -1254,6 +1433,12 @@ def main():
     ap.add_argument("--sample-temperature", type=float, default=0.8)
     ap.add_argument("--beta", type=float, default=0.04)
     ap.add_argument("--clip-eps", type=float, default=0.2)
+    ap.add_argument("--oc-grpo", action=argparse.BooleanOptionalAction, default=True,
+                    help="OC-GRPO: re-sample a 0/G group under g(x)=(x, hint) with off-context ratios")
+    ap.add_argument("--oc-clip-lo", type=float, default=0.2)
+    ap.add_argument("--oc-clip-hi", type=float, default=1.28)
+    ap.add_argument("--dash-weight", type=float, default=0.1,
+                    help="DASH tail-signal penalty weight (0 disables S1/S3/S6)")
     ap.add_argument("--loss-norm", choices=["token", "sequence"], default="token")
     ap.add_argument("--lambda-len", type=float, default=0.2)
     ap.add_argument("--len-ref", type=int, default=512)
