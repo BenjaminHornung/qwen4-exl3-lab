@@ -21,6 +21,7 @@ Usage before calling `exllamav3.conversion.convert_model`:
     exl3_v5_patch.apply_exl3_v5_patch()
 """
 from __future__ import annotations
+import math
 import torch
 import torch.nn.functional as F
 
@@ -182,6 +183,36 @@ def _qep_solve_damped(H: torch.Tensor, B: torch.Tensor, reg: float = 0.025, dtyp
     return U @ ((U.T @ B) / ev.unsqueeze(1))
 
 
+def qep_adjust_weight_from_stats(
+    weight: torch.Tensor,
+    H_qq: torch.Tensor,
+    cross: torch.Tensor,
+    alpha: float = 0.5,
+    reg: float = 0.025,
+    order: str = "projection",
+) -> torch.Tensor:
+    """Adjust ``weight`` [out, in] from pre-accumulated ``H_qq`` and ``cross`` [in, in]."""
+    if H_qq.numel() == 0 or cross.numel() == 0:
+        return weight
+    W = weight.float()
+    try:
+        if order == "projection":
+            Z = _qep_solve_damped(H_qq, cross, reg)
+            corr = W @ Z.to(W.dtype).T
+        elif order == "gptq":
+            Z = _qep_solve_damped(H_qq, cross, reg)
+            corr = W @ Z.to(W.dtype)
+        else:
+            Z = _qep_solve_damped(H_qq, cross.T.contiguous(), reg)
+            corr = W @ Z.to(W.dtype).T
+        out = W - float(alpha) * corr
+        if not torch.isfinite(out).all():
+            return weight
+        return out.to(weight.dtype)
+    except Exception:
+        return weight
+
+
 def qep_adjust_weight(
     weight: torch.Tensor,
     H: torch.Tensor,
@@ -213,56 +244,52 @@ def qep_adjust_weight(
     """
     if X_ref.numel() == 0 or X_quant.numel() == 0:
         return weight
-    W = weight.float()
     Xr = X_ref.float()
     Xq = X_quant.float()
     dX = Xq - Xr
     rows = float(Xr.shape[0])
-    try:
-        X_src = Xq if cross_source == "quant" else Xr
-        cross = (X_src.T @ dX) / rows  # [in, in], per-token mean
-        H_eff = H.float() if H_is_mean else (H.float() / rows)
-        if order == "projection":
-            # Exact normal eq for min ||X_q (W_new)^T - X_ref W^T||_F^2:
-            # H_eff Z = cross -> W_new = W - alpha * W @ Z^T
-            Z = _qep_solve_damped(H_eff, cross, reg)
-            corr = W @ Z.to(W.dtype).T
-        elif order == "gptq":
-            Z = _qep_solve_damped(H_eff, cross, reg)
-            corr = W @ Z.to(W.dtype)
-        else:
-            # Literal reading of `W @ (X^T dA) @ A^-1`. cross and A^-1 do not
-            # commute, so this differs from the projection above; kept for exact reproduction.
-            Z = _qep_solve_damped(H_eff, cross.T.contiguous(), reg)
-            corr = W @ Z.to(W.dtype).T
-        out = W - float(alpha) * corr
-        if not torch.isfinite(out).all():
-            return weight
-        return out.to(weight.dtype)
-    except Exception:
-        return weight
+    X_src = Xq if cross_source == "quant" else Xr
+    cross = (X_src.T @ dX) / rows  # [in, in], per-token mean
+    H_eff = H.float() if H_is_mean else (H.float() / rows)
+    return qep_adjust_weight_from_stats(weight, H_eff, cross, alpha=alpha, reg=reg, order=order)
 
 
 class _QEPContext:
-    """Bounded capture + payload registry for QEP during a conversion run."""
+    """CPU-buffered bounded capture + chunked stats payload registry for QEP."""
 
-    def __init__(self, rows: int = 256, alpha: float = 0.5, reg: float = 0.025, enabled: bool = True):
+    def __init__(
+        self,
+        rows: int = 16384,
+        alpha: float = 0.5,
+        reg: float = 0.025,
+        enabled: bool = True,
+        min_oversample: float = 0.0,
+        min_rel_err: float = 0.0,
+        max_cpu_mb: int = 2048,
+    ):
         self.rows = max(int(rows), 1)
         self.alpha = float(alpha)
         self.reg = float(reg)
         self.enabled = bool(enabled)
-        self.captures: dict = {}   # key -> {"buf": [rows, width] fp16, "pos": int}
+        self.min_oversample = float(min_oversample)
+        self.min_rel_err = float(min_rel_err)
+        self.max_cpu_bytes = max(int(max_cpu_mb), 1) * 1024 * 1024
+        self.captures: dict = {}   # key -> {"chunks": list[Tensor], "kept": int, "pos": int, "width": int, "bytes": int}
         self.linears: dict = {}    # key -> Linear
         self.pending: dict = {}    # down key -> payload consumed by quantize_exl3_v5
         self.capture_id = None
+        self.cpu_bytes = 0
         self.errors = 0
         self.applied = 0
+        self.skipped = 0
+        self.last_rel_err = None
 
     def reset(self):
         self.captures.clear()
         self.linears.clear()
         self.pending.clear()
         self.capture_id = None
+        self.cpu_bytes = 0
 
     # -- capture ---------------------------------------------------------
     def observe(self, linear, x: torch.Tensor, params: dict):
@@ -285,30 +312,63 @@ class _QEPContext:
             if x.shape[-1] > width:
                 x = x[..., first:first + width]
         x = x.reshape(-1, x.shape[-1]).detach()
+        self.linears[linear.key] = linear
+        if role == "up_proj" and _qep_sibling_key(linear.key, "gate_proj") in self.captures:
+            return
+        width = int(x.shape[1])
         cap = self.captures.get(linear.key)
         if cap is None:
             cap = self.captures[linear.key] = {
-                "buf": torch.zeros((self.rows, x.shape[-1]), dtype=torch.float16, device=x.device),
+                "chunks": [],
+                "kept": 0,
                 "pos": 0,
+                "width": width,
+                "bytes": 0,
             }
-        if cap["buf"].shape[1] != x.shape[1]:
+        if cap["width"] != width:
             return
-        n = min(x.shape[0], self.rows)
-        if n:
-            start = cap["pos"] + x.shape[0] - n
-            idx = torch.arange(start, start + n, device=x.device) % self.rows
-            cap["buf"][idx] = x[-n:].to(torch.float16)
-        cap["pos"] += x.shape[0]
-        self.linears[linear.key] = linear
+        take = min(int(x.shape[0]), self.rows)
+        if take > 0:
+            chunk = x[-take:].to(device="cpu", dtype=torch.float16).contiguous()
+            chunks = list(cap["chunks"])
+            chunks.append(chunk)
+            kept = cap["kept"] + take
+            bytes_total = cap["bytes"] + chunk.numel() * 2
+            while kept > self.rows and len(chunks) > 1:
+                head = chunks[0]
+                if kept - head.shape[0] >= self.rows:
+                    chunks.pop(0)
+                    kept -= head.shape[0]
+                    bytes_total -= head.numel() * 2
+                else:
+                    drop = kept - self.rows
+                    chunks[0] = head[drop:].contiguous()
+                    kept -= drop
+                    bytes_total -= drop * width * 2
+                    break
+            if kept > self.rows:
+                drop = kept - self.rows
+                chunks[0] = chunks[0][drop:].contiguous()
+                kept -= drop
+                bytes_total = chunks[0].numel() * 2
+            delta_bytes = bytes_total - cap["bytes"]
+            if self.cpu_bytes + delta_bytes > self.max_cpu_bytes:
+                return
+            cap["chunks"] = chunks
+            cap["kept"] = kept
+            cap["bytes"] = bytes_total
+            self.cpu_bytes += delta_bytes
+        cap["pos"] += int(x.shape[0])
 
     def _ordered_rows(self, key: str):
         cap = self.captures.get(key)
-        if cap is None or cap["pos"] == 0:
+        if cap is None or cap["pos"] == 0 or not cap["chunks"]:
             return None
-        total = min(cap["pos"], self.rows)
-        start = cap["pos"] - total
-        idx = torch.arange(start, start + total, device=cap["buf"].device) % self.rows
-        return cap["buf"][idx].float()
+        if len(cap["chunks"]) == 1:
+            return cap["chunks"][0]
+        t = torch.cat(cap["chunks"], dim=0)
+        cap["chunks"] = [t]
+        return t
 
     # -- payload ---------------------------------------------------------
     def can_pair(self, down_key: str, pending_gu_keys: set[str] | None = None) -> bool:
@@ -319,7 +379,7 @@ class _QEPContext:
         if gk not in self.captures and uk not in self.captures:
             return False
         for k in (gk, uk):
-            if k not in self.captures:
+            if k not in self.linears:
                 continue
             if pending_gu_keys is not None and k in pending_gu_keys:
                 return True
@@ -358,15 +418,55 @@ class _QEPContext:
             return None
         try:
             with torch.no_grad():
-                xf = x.to(wg.device).float()
-                if wg.shape[0] != xf.shape[1]:
-                    wg, wu = wg.T, wu.T
-                a_q = torch.nn.functional.silu(xf @ wg.float()) * (xf @ wu.float())
-            m = min(a_q.shape[0], a_ref.shape[0])
-            n = min(a_q.shape[1], a_ref.shape[1])
-            if m == 0 or n == 0:
-                return None
-            return {"X_ref": a_ref[:m, :n].contiguous(), "X_quant": a_q[:m, :n].contiguous()}
+                m = min(int(x.shape[0]), int(a_ref.shape[0]))
+                if m == 0:
+                    return None
+                dev = wg.device
+                wg_f = wg.float()
+                wu_f = wu.float()
+                if wg_f.shape[0] != x.shape[1]:
+                    wg_f, wu_f = wg_f.T, wu_f.T
+                n = min(int(wg_f.shape[1]), int(a_ref.shape[1]))
+                if n == 0:
+                    return None
+                if self.min_oversample > 0.0 and m < int(round(self.min_oversample * n)):
+                    return None
+                wg_f = wg_f[:, :n]
+                wu_f = wu_f[:, :n]
+                h_qq = torch.zeros((n, n), dtype=torch.float64, device=dev)
+                cross = torch.zeros((n, n), dtype=torch.float64, device=dev)
+                ref_e = 0.0
+                dx_e = 0.0
+                aq_parts = [] if m <= 512 else None
+                chunk = 2048
+                for i0 in range(0, m, chunk):
+                    i1 = min(i0 + chunk, m)
+                    xf = x[i0:i1].to(device=dev, dtype=torch.float32)
+                    ar_d = a_ref[i0:i1, :n].to(device=dev, dtype=torch.float64)
+                    aq = torch.nn.functional.silu(xf @ wg_f) * (xf @ wu_f)
+                    aq_d = aq.double()
+                    dx_d = aq_d - ar_d
+                    h_qq.addmm_(aq_d.T, aq_d)
+                    cross.addmm_(aq_d.T, dx_d)
+                    ref_e += float(ar_d.square().sum().item())
+                    dx_e += float(dx_d.square().sum().item())
+                    if aq_parts is not None:
+                        aq_parts.append(aq)
+                rel_err = math.sqrt(dx_e / max(ref_e, 1e-30))
+                self.last_rel_err = rel_err
+                if self.min_rel_err > 0.0 and rel_err < self.min_rel_err:
+                    self.skipped += 1
+                    return None
+                payload = {
+                    "H_qq": (h_qq / float(m)).float(),
+                    "cross": (cross / float(m)).float(),
+                    "rows": m,
+                    "rel_err": round(rel_err, 5),
+                }
+                if aq_parts is not None:
+                    payload["X_ref"] = a_ref[:m, :n].float().contiguous()
+                    payload["X_quant"] = torch.cat(aq_parts, dim=0).contiguous()
+                return payload
         except Exception:
             self.errors += 1
             return None
@@ -389,7 +489,7 @@ def _qep_wrap_quantize(orig):
             return call(linears)
         try:
             gu = [l for l in linears
-                  if _qep_role(l.key) in ("gate_proj", "up_proj") and l.key in ctx.captures
+                  if _qep_role(l.key) in ("gate_proj", "up_proj") and l.key in ctx.linears
                   and getattr(getattr(l, "inner", None), "trellis", None) is None]
             gu_keys = {l.key for l in gu}
             dn = [l for l in linears if _qep_role(l.key) == "down_proj" and ctx.can_pair(l.key, gu_keys)]
@@ -469,7 +569,10 @@ def apply_exl3_v5_patch(
     use_qep: bool = True,
     qep_alpha: float = 0.5,
     qep_reg: float = 0.025,
-    qep_rows: int = 256,
+    qep_rows: int = 16384,
+    qep_min_oversample: float = 24.0,
+    qep_min_rel_err: float = 0.08,
+    qep_max_cpu_mb: int = 2048,
 ) -> None:
     """Apply the 16/16-verified EXL3-v5 patch to ExLlamaV3 1.7.4 in-place."""
     global _QEP_CTX
@@ -554,14 +657,23 @@ def apply_exl3_v5_patch(
         if _QEP_CTX is not None and _QEP_CTX.enabled:
             qep = _QEP_CTX.take(quant_args)
             if qep is not None:
-                # ExLlamaV3 weight layout is [in, out]; qep_adjust_weight operates on [out, in]
-                # with mean-normalized H_orig [in, in] matching finalize_capture_H.
-                w_adj_oi = qep_adjust_weight(
-                    weight.T, H_orig,
-                    qep["X_ref"].to(device), qep["X_quant"].to(device),
-                    alpha=_QEP_CTX.alpha, reg=_QEP_CTX.reg,
-                    H_is_mean=True,
-                )
+                # ExLlamaV3 weight layout is [in, out]; QEP operates on [out, in].
+                # Prefer chunked H_qq + cross accumulated on the realized quantized activations.
+                if "H_qq" in qep and "cross" in qep:
+                    w_adj_oi = qep_adjust_weight_from_stats(
+                        weight.T,
+                        qep["H_qq"].to(device),
+                        qep["cross"].to(device),
+                        alpha=_QEP_CTX.alpha,
+                        reg=_QEP_CTX.reg,
+                    )
+                else:
+                    w_adj_oi = qep_adjust_weight(
+                        weight.T, H_orig,
+                        qep["X_ref"].to(device), qep["X_quant"].to(device),
+                        alpha=_QEP_CTX.alpha, reg=_QEP_CTX.reg,
+                        H_is_mean=True,
+                    )
                 weight = w_adj_oi.T.contiguous()
                 weight_orig = weight.clone()
                 _QEP_CTX.applied += 1
@@ -645,7 +757,15 @@ def apply_exl3_v5_patch(
     qmod.quantize_exl3_batch = quantize_exl3_batch_v5
     qmod._qwen4_exl3_v5_patched = True
     if use_qep:
-        _QEP_CTX = _QEPContext(rows=qep_rows, alpha=qep_alpha, reg=qep_reg, enabled=True)
+        _QEP_CTX = _QEPContext(
+            rows=qep_rows,
+            alpha=qep_alpha,
+            reg=qep_reg,
+            enabled=True,
+            min_oversample=qep_min_oversample,
+            min_rel_err=qep_min_rel_err,
+            max_cpu_mb=qep_max_cpu_mb,
+        )
         install_qep_converter_hooks()
     else:
         _QEP_CTX = None
@@ -653,6 +773,6 @@ def apply_exl3_v5_patch(
         f"[EXL3-v5] Active: tilt={tilt_exp}, sign_trials={sign_trials}, "
         f"promote_mlp_sens={promote_mlp_sens}, 2D-ActOrder={use_actorder}, "
         f"2S-Diag-LDLQ={use_2s_diag_ldlq}, S-refit(r={refit_rounds}, ridge={refit_ridge}), "
-        f"QEP={'off' if not use_qep else f'a={qep_alpha}, reg={qep_reg}, rows={qep_rows}'}",
+        f"QEP={'off' if not use_qep else f'a={qep_alpha}, reg={qep_reg}, rows={qep_rows}, min_ov={qep_min_oversample}, min_rel={qep_min_rel_err}'}",
         flush=True,
     )

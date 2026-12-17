@@ -20,6 +20,7 @@ from exl3_v5.exl3_v5_patch import (  # noqa: E402
     _qep_solve_damped,
     _qep_sibling_key,
     qep_adjust_weight,
+    qep_adjust_weight_from_stats,
 )
 
 
@@ -285,7 +286,104 @@ class TestQEPContext(unittest.TestCase):
         self.assertEqual(taken[0]["X_ref"].shape, (4, h))
         self.assertEqual(taken[0]["X_quant"].shape, (4, h))
 
+    def test_adjust_weight_from_stats_matches_direct(self):
+        torch.manual_seed(17)
+        d, h, rows = 12, 8, 64
+        x_r = torch.randn(rows, h)
+        x_q = x_r + 0.1 * torch.randn(rows, h)
+        w = torch.randn(d, h)
+        h_qq = (x_q.T @ x_q) / float(rows)
+        cross = (x_q.T @ (x_q - x_r)) / float(rows)
+        expected = qep_adjust_weight(w, h_qq, x_r, x_q, alpha=0.5, reg=0.025, H_is_mean=True)
+        got = qep_adjust_weight_from_stats(w, h_qq, cross, alpha=0.5, reg=0.025)
+        self.assertTrue(torch.allclose(got, expected, atol=1e-5))
 
+    def test_min_oversample_guard_skips_under_sampled_layers(self):
+        from exl3_v5.exl3_v5_patch import _QEPContext
+
+        torch.manual_seed(19)
+        d, h = 16, 8
+        ctx = _QEPContext(rows=512, min_oversample=24.0)
+        cap = {"L0.gu": {}, "L0.down": {}}
+        g = _FakeLinear("L0.gate_proj", "L0.gu", d, h)
+        u = _FakeLinear("L0.up_proj", "L0.gu", d, h)
+        dn = _FakeLinear("L0.down_proj", "L0.down", h, d)
+        wg = torch.randn(d, h)
+        wu = torch.randn(d, h)
+        g.inner, u.inner = _FakeInner(wg), _FakeInner(wu)
+
+        # 64 < 24 * 8 = 192 -> skipped cleanly
+        x_small = torch.randn(64, d)
+        a_small = torch.nn.functional.silu(x_small @ wg) * (x_small @ wu)
+        for lin, act in ((g, x_small), (u, x_small), (dn, a_small)):
+            ctx.observe(lin, act, {"capture": cap})
+        self.assertIsNone(ctx.build_payload(dn))
+
+        # Add 192 more rows -> 256 >= 192 -> returns H_qq/cross payload
+        x_more = torch.randn(192, d)
+        a_more = torch.nn.functional.silu(x_more @ wg) * (x_more @ wu)
+        for lin, act in ((g, x_more), (u, x_more), (dn, a_more)):
+            ctx.observe(lin, act, {"capture": cap})
+        p = ctx.build_payload(dn)
+        self.assertIsNotNone(p)
+        self.assertEqual(p["rows"], 256)
+        self.assertEqual(tuple(p["H_qq"].shape), (h, h))
+        self.assertEqual(tuple(p["cross"].shape), (h, h))
+
+    def test_up_proj_capture_is_deduplicated(self):
+        from exl3_v5.exl3_v5_patch import _QEPContext
+
+        d, h, rows = 16, 8, 12
+        ctx = _QEPContext(rows=32)
+        cap = {"L0.gu": {}, "L0.down": {}}
+        g = _FakeLinear("L0.gate_proj", "L0.gu", d, h)
+        u = _FakeLinear("L0.up_proj", "L0.gu", d, h)
+        dn = _FakeLinear("L0.down_proj", "L0.down", h, d)
+        x = torch.randn(rows, d)
+        wg = torch.randn(d, h)
+        wu = torch.randn(d, h)
+        a = torch.nn.functional.silu(x @ wg) * (x @ wu)
+        for lin, act in ((g, x), (u, x), (dn, a)):
+            ctx.observe(lin, act, {"capture": cap})
+        self.assertIn(g.key, ctx.captures)
+        self.assertNotIn(u.key, ctx.captures)
+        self.assertIn(u.key, ctx.linears)
+        g.inner, u.inner = _FakeInner(wg), _FakeInner(wu)
+        p = ctx.build_payload(dn)
+        self.assertIsNotNone(p)
+        self.assertEqual(p["rows"], rows)
+
+    def test_min_rel_err_gate_skips_high_precision_layers(self):
+        from exl3_v5.exl3_v5_patch import _QEPContext
+
+        torch.manual_seed(23)
+        d, h, rows = 16, 8, 256
+        ctx = _QEPContext(rows=512, min_oversample=24.0, min_rel_err=0.08)
+        cap = {"L0.gu": {}, "L0.down": {}}
+        g = _FakeLinear("L0.gate_proj", "L0.gu", d, h)
+        u = _FakeLinear("L0.up_proj", "L0.gu", d, h)
+        dn = _FakeLinear("L0.down_proj", "L0.down", h, d)
+        wg = torch.randn(d, h)
+        wu = torch.randn(d, h)
+        x = torch.randn(rows, d)
+        a_ref = torch.nn.functional.silu(x @ wg) * (x @ wu)
+        for lin, act in ((g, x), (u, x), (dn, a_ref)):
+            ctx.observe(lin, act, {"capture": cap})
+
+        # Near-exact quantized gate/up (rel_err < 0.08) -> skipped
+        g.inner = _FakeInner(wg + 0.005 * torch.randn_like(wg))
+        u.inner = _FakeInner(wu + 0.005 * torch.randn_like(wu))
+        self.assertIsNone(ctx.build_payload(dn))
+        self.assertIsNotNone(ctx.last_rel_err)
+        self.assertLess(ctx.last_rel_err, 0.08)
+        self.assertEqual(ctx.skipped, 1)
+
+        # Coarsely quantized gate/up (rel_err >= 0.08) -> returns payload with rel_err
+        g.inner = _FakeInner(wg + 0.5 * torch.randn_like(wg))
+        u.inner = _FakeInner(wu + 0.5 * torch.randn_like(wu))
+        p = ctx.build_payload(dn)
+        self.assertIsNotNone(p)
+        self.assertGreaterEqual(p["rel_err"], 0.08)
 
 
 if __name__ == "__main__":
