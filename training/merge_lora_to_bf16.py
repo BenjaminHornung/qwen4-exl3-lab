@@ -81,13 +81,17 @@ def main():
         src_s = os.path.join(args.base_dir, shard)
         dst_s = os.path.join(args.out_dir, shard)
         if not hits:
-            # Bit-identical hardlink (or copy if cross-device) -> 0s & 0 extra disk!
-            if os.path.exists(dst_s):
+            # Resolve HF hub relative symlink -> blob file so hardlink works across directories!
+            real_src = os.path.realpath(src_s)
+            if os.path.lexists(dst_s):
                 os.unlink(dst_s)
             try:
-                os.link(src_s, dst_s)
+                os.link(real_src, dst_s)
             except OSError:
-                shutil.copy2(src_s, dst_s)
+                try:
+                    os.symlink(real_src, dst_s)
+                except OSError:
+                    shutil.copy2(real_src, dst_s)
             copied_shards += 1
             continue
 
