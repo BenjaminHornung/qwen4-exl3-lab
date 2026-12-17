@@ -138,8 +138,15 @@ def main():
     prompts_name = os.environ.get("C3_PROMPTS", "tier2_prompts.jsonl")
     generate = os.environ.get("C3_GENERATE", "0") == "1"
     out_sub = os.environ.get("C3_OUT_SUBDIR", f"c3_{sub}")
-    teacher_mode = os.environ.get("C3_TEACHER_MODE", "same")
+    teacher_mode = os.environ.get("C3_TEACHER_MODE", "frozen")
     teacher_ctx = os.environ.get("C3_TEACHER_CONTEXT", "hint")
+    divergence = os.environ.get("C3_DIVERGENCE", "jsd")
+    anchor_nll = os.environ.get("C3_ANCHOR_NLL", "0.25")
+    lr = os.environ.get("C3_LR", "1.5e-5")
+    max_steps = os.environ.get("C3_MAX_STEPS", "250")
+    skip_k = os.environ.get("C3_SKIP_FIRST_K_KL", "4")
+    drop_trunc = os.environ.get("C3_DROP_TRUNCATED", "1") == "1"
+    sanity_chk = os.environ.get("C3_SANITY_CHECK", "1") == "1"
     concise = os.environ.get("C3_CONCISE", "1") == "1"
 
     run("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader")
@@ -147,6 +154,7 @@ def main():
     vram = gpu_mem_gb()
     max_len = int(os.environ.get("C3_MAX_LEN") or (4096 if vram >= 90 else 3072))
     log(f"GPU {vram:.1f} GB -> max_len {max_len} | tier1={tier1_repo}/{sub} | teacher={teacher_mode}/{teacher_ctx} "
+        f"div={divergence} nll={anchor_nll} lr={lr} steps={max_steps} skip_k={skip_k} "
         f"concise={concise} | generate={generate}")
     run("pip install -q --upgrade 'transformers>=5.26.0' peft bitsandbytes accelerate huggingface_hub "
         "safetensors sentencepiece tiktoken xgrammar requests")
@@ -174,12 +182,13 @@ def main():
 
     out_dir = f"/tmp/{out_sub}"
     teacher_sys = "" if concise else "--teacher-system ''"
-    max_steps = os.environ.get("C3_MAX_STEPS", "0")
+    extra_flags = (" --drop-truncated" if drop_trunc else "") + (" --sanity-check" if sanity_chk else "")
     run(
         f"{sys.executable} -u {REPO}/training/train_opsdc_tier2.py --model {BASE_MODEL} "
         f"--tier1-adapter {tier1_repo}/{sub} --rollouts-jsonl {rollouts} --out-dir {out_dir} "
         f"--teacher-context {teacher_ctx} --teacher-mode {teacher_mode} {teacher_sys} "
-        f"--divergence reverse_kl --anchor-nll-weight 0.05 --lr {os.environ.get('C3_LR', '5e-5')} "
+        f"--divergence {divergence} --anchor-nll-weight {anchor_nll} --lr {lr} "
+        f"--skip-first-k-kl {skip_k}{extra_flags} "
         f"--batch-size 1 --grad-accum 8 --epochs {os.environ.get('C3_EPOCHS', '1')} --max-len {max_len} "
         f"--max-hint-tokens 1024 --max-steps {max_steps} --save-every 0 --log-every 10 --seed 42"
     )

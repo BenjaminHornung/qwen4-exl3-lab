@@ -237,9 +237,12 @@ def encode_example(tokenizer, row, max_len, args_teacher_system, teacher_context
 
 
 def encode_rollouts(rows, tokenizer, max_len, args_teacher_system, teacher_context="none",
-                    max_hint_tokens=0):
+                    max_hint_tokens=0, drop_truncated=False):
     encoded, reasons = [], Counter()
     for row in rows:
+        if drop_truncated and row.get("truncated"):
+            reasons["truncated"] += 1
+            continue
         ex, why = encode_example(tokenizer, row, max_len, args_teacher_system, teacher_context, max_hint_tokens)
         if ex is None:
             reasons[why] += 1
@@ -322,10 +325,14 @@ def _token_divergence(zs, zt, divergence):
     raise ValueError(f"unknown divergence: {divergence}")
 
 
-def distillation_loss(s_logits, t_logits, divergence="reverse_kl", temperature=1.0, chunk=256):
-    """Token-level Reverse-KL or JSD (mean over tokens). Keeps the autograd graph."""
+def distillation_loss(s_logits, t_logits, divergence="reverse_kl", temperature=1.0, chunk=256,
+                      skip_first_k=0):
+    """Token-level Reverse-KL or JSD (mean over tokens after skip_first_k). Keeps the autograd graph."""
     s_logits = s_logits.reshape(-1, s_logits.shape[-1])
     t_logits = t_logits.reshape(-1, t_logits.shape[-1])
+    if skip_first_k > 0:
+        s_logits = s_logits[skip_first_k:]
+        t_logits = t_logits[skip_first_k:]
     if s_logits.numel() == 0:
         return s_logits.new_zeros(())
     total, count = None, 0
@@ -342,8 +349,8 @@ def anchor_nll(s_logits, labels):
 
 
 def kd_nll_backward(s_logits, t_logits, labels, divergence="reverse_kl", temperature=1.0,
-                    nll_weight=0.05, scale=1.0, chunk=256):
-    """Backward of scale*(KL_mean*T^2 + nll_weight*NLL_mean) with bounded memory.
+                    nll_weight=0.05, scale=1.0, chunk=256, skip_first_k=0):
+    """Backward of scale*(KL_mean[skip_first_k:] * T^2 + nll_weight*NLL_mean) with bounded memory.
 
     The student logits are split into detached leaf chunks; each chunk's fp32 softmax graph is
     built, back-propagated and freed before the next one. The collected logit gradients are
@@ -352,18 +359,29 @@ def kd_nll_backward(s_logits, t_logits, labels, divergence="reverse_kl", tempera
     n = s_logits.shape[0]
     if n == 0:
         return 0.0, 0.0
+    skip_k = max(0, min(int(skip_first_k), n))
+    kl_denom = max(n - skip_k, 1)
     grads, kl_sum, nll_sum = [], 0.0, 0.0
     for i in range(0, n, chunk):
-        leaf = s_logits[i:i + chunk].detach().requires_grad_(True)
-        zt = t_logits[i:i + chunk].float() / temperature
-        val = _token_divergence(leaf.float() / temperature, zt, divergence)
-        kl_c = val.sum() * (temperature ** 2) / n
-        nll_c = F.cross_entropy(leaf.float(), labels[i:i + chunk].long(), reduction="sum") / n
-        ((kl_c + nll_weight * nll_c) * scale).backward()
+        end = min(i + chunk, n)
+        leaf = s_logits[i:end].detach().requires_grad_(True)
+        nll_c = F.cross_entropy(leaf.float(), labels[i:end].long(), reduction="sum") / n
+        if end <= skip_k:
+            loss_c = nll_weight * nll_c
+            kl_val = 0.0
+        else:
+            off = max(0, skip_k - i)
+            zt = t_logits[i + off:end].float() / temperature
+            val = _token_divergence(leaf[off:].float() / temperature, zt, divergence)
+            kl_c = val.sum() * (temperature ** 2) / kl_denom
+            loss_c = kl_c + nll_weight * nll_c
+            kl_val = float(kl_c.detach())
+            del zt, val, kl_c
+        (loss_c * scale).backward()
         grads.append(leaf.grad)
-        kl_sum += float(kl_c.detach())
+        kl_sum += kl_val
         nll_sum += float(nll_c.detach())
-        del leaf, zt, val, kl_c, nll_c
+        del leaf, nll_c, loss_c
     if s_logits.requires_grad:
         s_logits.backward(torch.cat(grads, dim=0))
     return kl_sum, nll_sum
@@ -439,6 +457,16 @@ def self_test_losses():
         assert torch.allclose(w.grad, g_ref, atol=1e-5), div
         assert abs(kl - float(distillation_loss(w.detach(), t, div, 2.0))) < 1e-4
         assert abs(nll - float(anchor_nll(w.detach(), y))) < 1e-4
+        w.grad = None
+        # skip_first_k=4 must zero KL on prefix tokens while keeping NLL over all n tokens.
+        ref_sk = (distillation_loss(w * 1.0, t, div, 2.0, skip_first_k=4) + 0.05 * anchor_nll(w * 1.0, y)) * 0.25
+        ref_sk.backward()
+        g_sk = w.grad.clone()
+        w.grad = None
+        kl_sk, nll_sk = kd_nll_backward(w * 1.0, t, y, div, 2.0, 0.05, 0.25, chunk=3, skip_first_k=4)
+        assert torch.allclose(w.grad, g_sk, atol=1e-5), f"{div} skip_first_k"
+        assert abs(kl_sk - float(distillation_loss(w.detach(), t, div, 2.0, skip_first_k=4))) < 1e-4
+        assert abs(nll_sk - float(anchor_nll(w.detach(), y))) < 1e-4
 
 
 def self_test_alignment():
@@ -467,9 +495,11 @@ def self_test_alignment():
     # Inline <think> responses are split into reasoning/content (never encoded as literal text).
     n = normalize_rollout_row({"prompt": "p", "response": "<think>\nr r\n</think>\n\nans"}, 0)
     assert (n["reasoning"], n["content"]) == ("r r", "ans")
-    # Truncated rollouts lose the synthetic <|im_end|>.
+    # Truncated rollouts lose the synthetic <|im_end|> and can be dropped cleanly.
     ex = encode_example(tok, dict(row, truncated=True), 4096, "", "hint")[0]
     assert ex["s_ids"][-1] != tok.eos_token_id
+    enc_drop, rs_drop = encode_rollouts([dict(row, truncated=True), row], tok, 4096, CONCISE_SYSTEM, "hint", drop_truncated=True)
+    assert len(enc_drop) == 1 and rs_drop["truncated"] == 1
     # Max-len: the response is cut so that BOTH sequences fit.
     ex = encode_example(tok, dict(row, reasoning="r" * 500), 200 + 0, "", "hint")
     assert ex[0] is None or len(ex[0]["t_ids"]) <= 200
@@ -506,6 +536,61 @@ def self_test_misc():
     assert "model.layers.1.ple.ple_embedding" not in dmap  # would prefix-match the 38 GiB weight
     assert dmap["model.layers.1.ple.ple_embedding.ngram_mods"] == 0
     assert dmap["model.layers.1.ple.ple_embedding.proj"] == 0 and dmap["lm_head"] == 0
+    _check_sanity_text("The final answer is \\boxed{40}.")
+    for bad in ("", "Reference maximally concise. " * 6, "one two three four " * 6):
+        try:
+            _check_sanity_text(bad)
+            raise AssertionError(f"expected collapse rejection for {bad!r}")
+        except RuntimeError:
+            pass
+
+
+def _check_sanity_text(text):
+    clean = (text or "").strip()
+    if not clean:
+        raise RuntimeError("SANITY_COLLAPSE_DETECTED: empty generation")
+    low = clean.lower()
+    for banned in ("reference maximally", "maximally concise", "reference hint (privileged"):
+        if banned in low:
+            raise RuntimeError(f"SANITY_COLLAPSE_DETECTED: leaked teacher prompt phrase {banned!r}")
+    words = low.split()
+    if len(words) >= 4:
+        counts = Counter(tuple(words[i:i + 4]) for i in range(len(words) - 3))
+        top_shingle, top_cnt = counts.most_common(1)[0]
+        if top_cnt >= 6:
+            raise RuntimeError(f"SANITY_COLLAPSE_DETECTED: 4-word shingle {' '.join(top_shingle)!r} repeated {top_cnt}x")
+
+
+@torch.no_grad()
+def run_sanity_check(model, tokenizer, student=None):
+    if student and hasattr(model, "set_adapter") and TEACHER_ADAPTER in getattr(model, "peft_config", {}):
+        model.set_adapter(STUDENT_ADAPTER)
+    prompts = [
+        "Compute (18*24 - 72) / 9 and put the integer in \\boxed{}.",
+        "Erkläre in einem kurzen deutschen Satz, was ein Cache-Hit ist.",
+        "Alice has 3 sisters and 2 brothers. How many sisters does her brother Bob have?",
+    ]
+    was_training = model.training
+    model.eval()
+    try:
+        dev = next((p.device for p in model.parameters() if p.device.type == "cuda"), torch.device("cuda:0"))
+        for idx, p in enumerate(prompts, 1):
+            ids = _chat_ids(tokenizer, chat_messages("", p), True)
+            enc = torch.tensor([ids], dtype=torch.long, device=dev)
+            out = model.generate(
+                input_ids=enc, attention_mask=torch.ones_like(enc),
+                max_new_tokens=160, do_sample=False, pad_token_id=tokenizer.pad_token_id,
+            )
+            gen = out[0, enc.shape[1]:].tolist()
+            eos = tokenizer.eos_token_id
+            if eos is not None and eos in gen:
+                gen = gen[:gen.index(eos)]
+            text = tokenizer.decode(gen, skip_special_tokens=False).replace("<|endoftext|>", "")
+            log(f"[Sanity #{idx}] tokens={len(gen)} text={text[:260]!r}")
+            _check_sanity_text(text)
+    finally:
+        model.train(was_training)
+    log("[Sanity] Passed all 3 post-train generation checks.")
 
 
 # --------------------------------------------------------------------------------------
@@ -648,7 +733,8 @@ def train(args):
         rows = rows[: args.max_rollouts]
 
     encoded, reasons = encode_rollouts(rows, tokenizer, args.max_len, args.teacher_system,
-                                       args.teacher_context, args.max_hint_tokens)
+                                       args.teacher_context, args.max_hint_tokens,
+                                       drop_truncated=args.drop_truncated)
     if not encoded:
         raise SystemExit(f"no usable rollouts after tokenisation/alignment ({dict(reasons)})")
     n_hint = sum(1 for x in encoded if x["has_hint"])
@@ -697,7 +783,8 @@ def train(args):
             s_logits = response_logits(model, batch["s_input_ids"], batch["s_attn"], batch["s_start"], batch["resp_len"])
             labels = gather_response_labels(batch["s_input_ids"], batch["s_start"], batch["resp_len"])
             kl, nll = kd_nll_backward(s_logits, t_logits, labels, args.divergence, args.kd_temperature,
-                                      args.anchor_nll_weight, 1.0 / args.grad_accum, args.kd_chunk)
+                                      args.anchor_nll_weight, 1.0 / args.grad_accum, args.kd_chunk,
+                                      skip_first_k=args.skip_first_k_kl)
             del s_logits, t_logits, labels
             loss = kl + args.anchor_nll_weight * nll
             if not math.isfinite(loss):
@@ -769,8 +856,16 @@ def train(args):
 
     if student:
         model.save_pretrained(args.out_dir, selected_adapters=[STUDENT_ADAPTER])
+        cfg_file = os.path.join(args.out_dir, "adapter_config.json")
+        sub_dir = os.path.join(args.out_dir, STUDENT_ADAPTER)
+        if not os.path.exists(cfg_file) and os.path.isdir(sub_dir):
+            for fname in os.listdir(sub_dir):
+                os.replace(os.path.join(sub_dir, fname), os.path.join(args.out_dir, fname))
+            os.rmdir(sub_dir)
     else:
         model.save_pretrained(args.out_dir)
+    if not os.path.exists(os.path.join(args.out_dir, "adapter_config.json")):
+        raise RuntimeError(f"missing adapter_config.json directly in {args.out_dir}")
     tokenizer.save_pretrained(args.out_dir)
     summary = {
         "steps": g_step,
@@ -793,6 +888,8 @@ def train(args):
         json.dump({"config": vars(args), "summary": summary, "history": history}, f, indent=2)
     log(f"[DONE] Saved Tier-2 OPSDC adapter -> {args.out_dir} in {summary['elapsed_min']:.1f} min")
     log(f"[Metrics] {json.dumps(summary)}")
+    if args.sanity_check:
+        run_sanity_check(model, tokenizer, student=student)
 
 
 # --------------------------------------------------------------------------------------
@@ -860,6 +957,10 @@ def build_parser():
     ap.add_argument("--kd-chunk", type=int, default=256, help="response tokens per KL chunk")
     ap.add_argument("--divergence", choices=["reverse_kl", "jsd"], default="reverse_kl")
     ap.add_argument("--anchor-nll-weight", type=float, default=0.05)
+    ap.add_argument("--skip-first-k-kl", type=int, default=0,
+                    help="skip KL loss on the first K response tokens (keeps anchor NLL on all tokens)")
+    ap.add_argument("--drop-truncated", action="store_true", help="skip rows with truncated=True")
+    ap.add_argument("--sanity-check", action="store_true", help="run 3 greedy sanity prompts after save")
     ap.add_argument("--teacher-system", default=CONCISE_SYSTEM, help="concise instruction ('' disables)")
     ap.add_argument("--teacher-context", choices=["none", "hint"], default="none",
                     help="hint = teacher additionally sees the rollout's hidden `hint` (privileged context)")
