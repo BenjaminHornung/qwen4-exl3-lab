@@ -170,6 +170,26 @@ class TestTokenLogpsAndGrpoFixes(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "SANITY_COLLAPSE_DETECTED"):
             grpo._check_sanity_text("")
 
+    def test_encode_prompt_ids_unwraps_transformers_outputs(self):
+        expected = torch.tensor([[11, 22, 33]], dtype=torch.long)
+
+        class _BatchEncodingLike:
+            def __init__(self, ids):
+                self.input_ids = ids
+
+        for ret in (
+            _BatchEncodingLike(expected.clone()),
+            {"input_ids": expected.clone()},
+            expected.clone(),
+            torch.tensor([11, 22, 33], dtype=torch.long),
+            [11, 22, 33],
+        ):
+            tok = mock.Mock()
+            tok.apply_chat_template.return_value = ret
+            got = grpo._encode_prompt_ids(tok, "hi", torch.device("cpu"))
+            self.assertEqual(tuple(got.shape), (1, 3))
+            self.assertTrue(torch.equal(got, expected))
+
 
 class TestMtpDeviceMapAndLoad4Bit(unittest.TestCase):
     def test_check_mtp_drift_delegates_to_qwen4_train_common_without_root_entry(self):

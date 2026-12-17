@@ -779,6 +779,24 @@ def response_token_logps(model, prompt_ids, resp_ids, resp_mask, pad_id):
     return lp[:, P - 1:P - 1 + R], m[:, P - 1:P - 1 + R]
 
 
+def _encode_prompt_ids(tokenizer, prompt, device):
+    enc = tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}],
+        tokenize=True,
+        add_generation_prompt=True,
+        return_tensors="pt",
+    )
+    if hasattr(enc, "input_ids"):
+        enc = enc.input_ids
+    elif isinstance(enc, dict):
+        enc = enc["input_ids"]
+    elif not isinstance(enc, torch.Tensor):
+        enc = torch.tensor([list(enc)], dtype=torch.long)
+    if enc.dim() == 1:
+        enc = enc.unsqueeze(0)
+    return enc.to(device)
+
+
 def oc_grpo_loss(model, tokenizer, ex, details, args, ref_name, use_adapter):
     """OC-GRPO: re-sample a 0/G group under g(x) = (x, hint), return (loss, advantages).
 
@@ -799,10 +817,8 @@ def oc_grpo_loss(model, tokenizer, ex, details, args, ref_name, use_adapter):
         return None, None
     resp = seqs_h[:, prompt_len_h:]
     resp_mask = response_mask(seqs_h, prompt_len_h, tokenizer.eos_token_id)[:, prompt_len_h:]
-    x_ids = tokenizer.apply_chat_template([{"role": "user", "content": ex["prompt"]}], tokenize=True,
-                                          add_generation_prompt=True, return_tensors="pt").to(resp.device)
-    g_ids = tokenizer.apply_chat_template([{"role": "user", "content": hint}], tokenize=True,
-                                          add_generation_prompt=True, return_tensors="pt").to(resp.device)
+    x_ids = _encode_prompt_ids(tokenizer, ex["prompt"], resp.device)
+    g_ids = _encode_prompt_ids(tokenizer, hint, resp.device)
     with torch.no_grad():
         old_lp, _ = response_token_logps(model, g_ids, resp, resp_mask, tokenizer.pad_token_id)
         if ref_name:
@@ -1209,24 +1225,13 @@ def run_sanity_check(model, tokenizer):
         if dev is None:
             dev = next((p.device for p in model.parameters()), torch.device("cpu"))
         for idx, p in enumerate(prompts, 1):
-            enc = tokenizer.apply_chat_template(
-                [{"role": "user", "content": p}],
-                tokenize=True,
-                add_generation_prompt=True,
-                return_tensors="pt",
-            )
-            if hasattr(enc, "input_ids"):
-                enc = enc.input_ids
-            elif isinstance(enc, dict):
-                enc = enc["input_ids"]
-            elif not isinstance(enc, torch.Tensor):
-                enc = torch.tensor([list(enc)], dtype=torch.long)
-            enc = enc.to(dev)
+            enc = _encode_prompt_ids(tokenizer, p, dev)
             out = model.generate(
                 input_ids=enc,
                 attention_mask=torch.ones_like(enc),
                 max_new_tokens=160,
                 do_sample=False,
+                use_cache=True,
                 pad_token_id=tokenizer.pad_token_id,
             )
             gen = out[0, enc.shape[1]:].tolist()
@@ -1244,18 +1249,22 @@ def run_sanity_check(model, tokenizer):
 @torch.no_grad()
 def generate_group(model, tokenizer, prompt, group_size, args):
     was_training = model.training
+    was_gc = bool(getattr(model, "is_gradient_checkpointing", False))
     model.eval()
-    enc = tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt}], tokenize=True, add_generation_prompt=True,
-        return_tensors="pt",
-    ).to("cuda:0")
-    out = model.generate(
-        input_ids=enc, attention_mask=torch.ones_like(enc),
-        max_new_tokens=args.max_new_tokens, do_sample=True,
-        temperature=args.sample_temperature, top_p=0.95,
-        num_return_sequences=group_size, pad_token_id=tokenizer.pad_token_id,
-    )
-    model.train(was_training)
+    if was_gc and hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
+    try:
+        enc = _encode_prompt_ids(tokenizer, prompt, "cuda:0")
+        out = model.generate(
+            input_ids=enc, attention_mask=torch.ones_like(enc),
+            max_new_tokens=args.max_new_tokens, do_sample=True,
+            temperature=args.sample_temperature, top_p=0.95, use_cache=True,
+            num_return_sequences=group_size, pad_token_id=tokenizer.pad_token_id,
+        )
+    finally:
+        if was_gc and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.train(was_training)
     return out, enc.shape[1]
 
 
@@ -1268,6 +1277,7 @@ def train(args):
     t0 = time.time()
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    os.makedirs(args.out_dir, exist_ok=True)
     leak_index = build_leak_index(args.heldout_jsonl, os.path.join(args.out_dir, "heldout_index.jsonl"))
     examples, leak_stats = load_examples(args, leak_index)
     random.shuffle(examples)
@@ -1295,7 +1305,6 @@ def train(args):
     sched = get_cosine_schedule_with_warmup(
         opt, num_warmup_steps=max(5, int(0.05 * total_steps)), num_training_steps=total_steps)
 
-    os.makedirs(args.out_dir, exist_ok=True)
     metrics_path = os.path.join(args.out_dir, "metrics.jsonl")
     history = []
     g_step = 0
