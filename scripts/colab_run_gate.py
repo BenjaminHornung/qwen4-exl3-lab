@@ -148,10 +148,10 @@ def setup_vllm(spec):
         log(f"reusing {VENV} ({spec})")
     else:
         run("pip install -q uv")
-        run(f"uv venv --python 3.12 {VENV}")
-        # Own venv: vLLM pins its own torch/CUDA 13.2 stack and must not clobber the
-        # training stack of the persistent session.
-        run(f"uv pip install --python {vpy} '{spec}' 'transformers>=5.26.0' tiktoken sentencepiece "
+        run(f"uv venv --clear --python 3.12 {VENV}")
+        # Own venv: vLLM pins its own torch/CUDA 13.2 stack and transformers (<5.26.0),
+        # isolated from the training stack of the persistent session.
+        run(f"uv pip install --python {vpy} '{spec}' tiktoken sentencepiece "
             "huggingface_hub hf_transfer")
     run(f"{vpy} -c 'import vllm, torch, transformers; print(\"VLLM_VERSIONS\", vllm.__version__, "
         "torch.__version__, torch.version.cuda, transformers.__version__)'")
