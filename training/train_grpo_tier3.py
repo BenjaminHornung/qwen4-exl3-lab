@@ -652,10 +652,12 @@ def verify_response(example, response):
         ok, detail = python_verifier(response, io_tests=example.get("io_tests"), timeout=example.get("timeout", 3.0))
         return (1.0 if ok else 0.0), {"detail": detail}
     if kind == "tool_json":
-        return tool_verifier(response, example.get("expected_calls", []), example.get("tool_schemas", "[]"))
+        ok, detail = tool_verifier(response, example.get("expected_calls", []), example.get("tool_schemas", "[]"))
+        return ok, {"detail": detail}
     if kind == "mc":
-        return mc_verifier(response, example.get("answer_idx", 0), example.get("n_choices", 4))
-    return 0.0, "unknown_verify_kind"
+        ok, detail = mc_verifier(response, example.get("answer_idx", 0), example.get("n_choices", 4))
+        return ok, {"detail": detail}
+    return 0.0, {"detail": "unknown_verify_kind"}
 
 
 def length_gated_reward(r_acc, n_tokens, len_ref=512, lambda_len=0.2):
@@ -713,7 +715,7 @@ def compute_dash_signals(text, group_lengths, group_correct=None, own_index=None
 def compute_reward(example, response, n_tokens, len_ref=512, lambda_len=0.2):
     r_acc, detail = verify_response(example, response)
     reward, bonus = length_gated_reward(r_acc, n_tokens, len_ref, lambda_len)
-    detail = dict(detail)
+    detail = dict(detail) if isinstance(detail, dict) else {"detail": detail}
     detail.update({"r_acc": r_acc, "len_bonus": bonus, "reward": reward, "n_tokens": n_tokens})
     return reward, r_acc, detail
 
@@ -1371,7 +1373,7 @@ def train(args):
             stats["correct"] += int(sum(raccs))
             sums["reward"] += sum(rewards) / len(rewards)
             sums["length"] += sum(lengths) / len(lengths)
-            sums["loss"] += float(loss)
+            sums["loss"] += float(loss.detach())
 
             if (gi + 1) % args.grad_accum == 0 or (gi + 1) == len(examples):
                 gdn_gn = tot_gn = 0.0

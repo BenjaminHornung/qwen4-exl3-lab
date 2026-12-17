@@ -190,6 +190,25 @@ class TestTokenLogpsAndGrpoFixes(unittest.TestCase):
             self.assertEqual(tuple(got.shape), (1, 3))
             self.assertTrue(torch.equal(got, expected))
 
+    def test_compute_reward_handles_all_verifier_kinds(self):
+        schema = json.dumps([{"name": "weather", "parameters": {
+            "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}])
+        cases = [
+            ({"verify": "math", "answer": "42"}, r"\boxed{42}", 1.0),
+            ({"verify": "tool_json", "expected_calls": [{"name": "weather", "arguments": {"city": "Berlin"}}],
+              "tool_schemas": schema}, "not json", 0.0),
+            ({"verify": "tool_json", "expected_calls": [{"name": "weather", "arguments": {"city": "Berlin"}}],
+              "tool_schemas": schema}, '<tool_call>{"name":"weather","arguments":{"city":"Berlin"}}</tool_call>', 1.0),
+            ({"verify": "mc", "answer_idx": 1, "n_choices": 4}, r"\boxed{B}", 1.0),
+            ({"verify": "does_not_exist"}, "anything", 0.0),
+        ]
+        for ex, resp, expected_acc in cases:
+            reward, r_acc, detail = grpo.compute_reward(ex, resp, n_tokens=64)
+            self.assertEqual(r_acc, expected_acc)
+            self.assertIsInstance(detail, dict)
+            self.assertIn("reward", detail)
+            self.assertEqual(reward, detail["reward"])
+
 
 class TestMtpDeviceMapAndLoad4Bit(unittest.TestCase):
     def test_check_mtp_drift_delegates_to_qwen4_train_common_without_root_entry(self):
