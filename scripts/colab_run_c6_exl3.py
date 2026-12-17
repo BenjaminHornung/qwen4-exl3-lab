@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -24,6 +25,7 @@ import time
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO_URL = "https://github.com/BenjaminHornung/qwen4-exl3-lab.git"
 REPO = "/tmp/qwen4-exl3-lab"
+DEFAULT_BASE_MODEL = "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic"
 
 FUSED_GDN_PATTERNS = (
     r"\bin_proj_qkvz\b",
@@ -241,6 +243,51 @@ def ensure_exllamav3() -> None:
         )
 
 
+def ensure_root_tokenizer_files(merged_dir: str, token: str = "", base_repo: str | None = None) -> list[str]:
+    """Ensure tokenizer.json (and chat_template.jinja) exist at merged_dir root for ExLlamaV3."""
+    populated: list[str] = []
+    targets = ("tokenizer.json", "chat_template.jinja")
+    compat_dir = os.path.join(merged_dir, "tokenizer-compat")
+
+    for fname in targets:
+        dst = os.path.join(merged_dir, fname)
+        if os.path.isfile(dst):
+            continue
+        compat_src = os.path.join(compat_dir, fname)
+        if os.path.isfile(compat_src):
+            shutil.copy2(compat_src, dst)
+            populated.append(fname)
+
+    missing = [fn for fn in targets if not os.path.isfile(os.path.join(merged_dir, fn))]
+    if missing:
+        cfg_repo = ""
+        cfg_path = os.path.join(merged_dir, "config.json")
+        if os.path.isfile(cfg_path):
+            with open(cfg_path, encoding="utf-8") as f:
+                cand = (json.load(f) or {}).get("_name_or_path")
+            if isinstance(cand, str) and "/" in cand and not os.path.exists(cand):
+                cfg_repo = cand.strip()
+        repo = (base_repo or "").strip() or os.environ.get("C6_BASE_MODEL", "").strip() or cfg_repo or DEFAULT_BASE_MODEL
+        from huggingface_hub import hf_hub_download
+
+        for fname in missing:
+            dst = os.path.join(merged_dir, fname)
+            try:
+                dl = hf_hub_download(repo_id=repo, filename=f"tokenizer-compat/{fname}", token=token or None)
+                shutil.copy2(dl, dst)
+                populated.append(fname)
+            except Exception as exc:
+                if fname == "chat_template.jinja":
+                    log(f"WARNING: failed to fetch tokenizer-compat/{fname} from {repo}: {exc}")
+                else:
+                    raise
+
+    tok_json = os.path.join(merged_dir, "tokenizer.json")
+    if not os.path.isfile(tok_json):
+        raise FileNotFoundError(f"missing {tok_json} required by exllamav3")
+    return populated
+
+
 def main() -> None:
     t0 = time.time()
     merged_dir = os.environ.get("C6_MERGED_DIR", "/tmp/merged_bf16_c5").strip()
@@ -270,6 +317,9 @@ def main() -> None:
 
     if not os.path.isfile(os.path.join(merged_dir, "config.json")):
         raise FileNotFoundError(f"missing merged BF16 model config.json in {merged_dir}")
+    populated = ensure_root_tokenizer_files(merged_dir, token=tok)
+    if populated:
+        log(f"populated root tokenizer files from tokenizer-compat: {populated}")
 
     recipes_dir = os.path.join(REPO, "exl3_v5", "recipes")
     recipe_path = resolve_recipe_path(recipe_arg, recipes_dir)
@@ -318,6 +368,7 @@ def main() -> None:
             log(f"using measured recipe -> {recipe_path}")
 
     work_dir = f"/tmp/exl3_work_{recipe_stem}"
+    shutil.rmtree(work_dir, ignore_errors=True)
     os.makedirs(work_dir, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
     convert_script = os.path.join(REPO, "exl3_v5", "convert_model_v5.py")

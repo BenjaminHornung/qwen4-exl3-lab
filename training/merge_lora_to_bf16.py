@@ -55,6 +55,14 @@ def main():
             if os.path.isfile(src):
                 shutil.copy2(src, dst)
 
+    compat_dir = os.path.join(args.base_dir, "tokenizer-compat")
+    if os.path.isdir(compat_dir):
+        for fname in ("tokenizer.json", "chat_template.jinja"):
+            src = os.path.join(compat_dir, fname)
+            dst = os.path.join(args.out_dir, fname)
+            if os.path.isfile(src) and not os.path.exists(dst):
+                shutil.copy2(src, dst)
+
     idx = json.load(open(os.path.join(args.base_dir, "model.safetensors.index.json"), encoding="utf-8"))
     wm = idx["weight_map"]
     shards = sorted(set(wm.values()))

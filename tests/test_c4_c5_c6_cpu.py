@@ -358,6 +358,59 @@ class TestExl3V5GdnAuditAndC6Helpers(unittest.TestCase):
         self.assertIn("-c", cmd_c)
         self.assertIn("-mb", cmd_c)
 
+    def test_c6_ensure_root_tokenizer_files_compat_and_hf_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            compat = os.path.join(td, "tokenizer-compat")
+            os.makedirs(compat)
+            with open(os.path.join(td, "tokenizer_config.json"), "w", encoding="utf-8") as f:
+                f.write('{"root": true}')
+            with open(os.path.join(compat, "tokenizer_config.json"), "w", encoding="utf-8") as f:
+                f.write('{"compat": true}')
+            with open(os.path.join(compat, "tokenizer.json"), "w", encoding="utf-8") as f:
+                f.write('{"version": "1.0"}')
+            with open(os.path.join(compat, "chat_template.jinja"), "w", encoding="utf-8") as f:
+                f.write("{{ bos_token }}")
+
+            populated = c6_runner.ensure_root_tokenizer_files(td)
+            self.assertEqual(set(populated), {"tokenizer.json", "chat_template.jinja"})
+            with open(os.path.join(td, "tokenizer.json"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"version": "1.0"}')
+            with open(os.path.join(td, "chat_template.jinja"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{{ bos_token }}")
+            with open(os.path.join(td, "tokenizer_config.json"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"root": true}')
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dl = os.path.join(td, "dl")
+            merged = os.path.join(td, "merged")
+            os.makedirs(src_dl)
+            os.makedirs(merged)
+            with open(os.path.join(merged, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"_name_or_path": None}, f)
+            tok_dl = os.path.join(src_dl, "tokenizer.json")
+            ct_dl = os.path.join(src_dl, "chat_template.jinja")
+            with open(tok_dl, "w", encoding="utf-8") as f:
+                f.write('{"dl": true}')
+            with open(ct_dl, "w", encoding="utf-8") as f:
+                f.write("{{ eos_token }}")
+
+            calls = []
+
+            def _fake_dl(*, repo_id, filename, token=None):
+                calls.append((repo_id, filename, token))
+                return tok_dl if filename.endswith("tokenizer.json") else ct_dl
+
+            fake_hf = types.SimpleNamespace(hf_hub_download=_fake_dl)
+            with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hf}):
+                populated = c6_runner.ensure_root_tokenizer_files(merged, token="tok_test")
+
+            self.assertEqual(set(populated), {"tokenizer.json", "chat_template.jinja"})
+            self.assertTrue(all(r == c6_runner.DEFAULT_BASE_MODEL and t == "tok_test" for r, _, t in calls))
+            with open(os.path.join(merged, "tokenizer.json"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), '{"dl": true}')
+            with open(os.path.join(merged, "chat_template.jinja"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{{ eos_token }}")
+
 
 class TestColabRunnersAndC5Helpers(unittest.TestCase):
     def test_colab_runners_compile_and_import_cleanly(self):
