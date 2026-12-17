@@ -240,6 +240,51 @@ class TestQEPContext(unittest.TestCase):
         # Same key but a new capture dict -> old ring reset, pos counted from 0 again.
         self.assertEqual(ctx.captures["L0.gate_proj"]["pos"], 3)
 
+    def test_wrap_quantize_same_batch_orders_gu_before_down(self):
+        import exl3_v5.exl3_v5_patch as patch_mod
+
+        torch.manual_seed(11)
+        d, h, rows = 16, 8, 6
+        ctx = patch_mod._QEPContext(rows=4, alpha=0.5, reg=0.025)
+        cap = {"L0.gu": {}, "L0.down": {}}
+        g = _FakeLinear("L0.gate_proj", "L0.gu", d, h)
+        u = _FakeLinear("L0.up_proj", "L0.gu", d, h)
+        dn = _FakeLinear("L0.down_proj", "L0.down", h, d)
+        x = torch.randn(rows, d)
+        wg = torch.randn(d, h)
+        wu = torch.randn(d, h)
+        a_ref = torch.nn.functional.silu(x.half().float() @ wg) * (x.half().float() @ wu)
+        for lin, act in ((g, x), (u, x), (dn, a_ref)):
+            ctx.observe(lin, act, {"capture": cap})
+
+        calls = []
+        taken = []
+
+        def fake_orig(args, linears, config, strategy, idx, devices, device_ratios, capture_H, state, out_sens=None):
+            calls.append([l.key for l in linears])
+            for l in linears:
+                if l.key == g.key:
+                    l.inner = _FakeInner(wg)
+                elif l.key == u.key:
+                    l.inner = _FakeInner(wu)
+                elif l.key == dn.key:
+                    taken.append(ctx.take({"key": dn.key}))
+                    l.inner = _FakeInner(torch.zeros(h, d))
+
+        wrapped = patch_mod._qep_wrap_quantize(fake_orig)
+        prev_ctx = patch_mod._QEP_CTX
+        patch_mod._QEP_CTX = ctx
+        try:
+            wrapped(None, [g, u, dn], None, None, 0, None, None, None, None)
+        finally:
+            patch_mod._QEP_CTX = prev_ctx
+
+        self.assertEqual(calls, [[g.key, u.key], [dn.key]])
+        self.assertEqual(len(taken), 1)
+        self.assertIsNotNone(taken[0])
+        self.assertEqual(taken[0]["X_ref"].shape, (4, h))
+        self.assertEqual(taken[0]["X_quant"].shape, (4, h))
+
 
 
 

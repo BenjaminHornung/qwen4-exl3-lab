@@ -311,7 +311,7 @@ class _QEPContext:
         return cap["buf"][idx].float()
 
     # -- payload ---------------------------------------------------------
-    def can_pair(self, down_key: str) -> bool:
+    def can_pair(self, down_key: str, pending_gu_keys: set[str] | None = None) -> bool:
         gk = _qep_sibling_key(down_key, "gate_proj")
         uk = _qep_sibling_key(down_key, "up_proj")
         if down_key not in self.captures:
@@ -319,6 +319,10 @@ class _QEPContext:
         if gk not in self.captures and uk not in self.captures:
             return False
         for k in (gk, uk):
+            if k not in self.captures:
+                continue
+            if pending_gu_keys is not None and k in pending_gu_keys:
+                return True
             lin = self.linears.get(k)
             if lin is not None and getattr(getattr(lin, "inner", None), "trellis", None) is not None:
                 return True
@@ -387,7 +391,8 @@ def _qep_wrap_quantize(orig):
             gu = [l for l in linears
                   if _qep_role(l.key) in ("gate_proj", "up_proj") and l.key in ctx.captures
                   and getattr(getattr(l, "inner", None), "trellis", None) is None]
-            dn = [l for l in linears if _qep_role(l.key) == "down_proj" and ctx.can_pair(l.key)]
+            gu_keys = {l.key for l in gu}
+            dn = [l for l in linears if _qep_role(l.key) == "down_proj" and ctx.can_pair(l.key, gu_keys)]
             if not dn:
                 return call(linears)
             chosen = {id(l) for l in gu} | {id(l) for l in dn}
