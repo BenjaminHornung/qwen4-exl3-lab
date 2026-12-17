@@ -78,7 +78,7 @@ def generate_rollouts(tok, repo, subdir, prompts_path, out_path, n, limit, engin
     cfg = {"max_len": 8192, "spec": "mtp"}
     vram = gpu_mem_gb()
     quant = "bf16" if vram >= 90 else "fp8"
-    gate.setup_vllm(os.environ.get("GATE_VLLM", "vllm==0.35.0"))
+    gate.setup_vllm(os.environ.get("GATE_VLLM", "nightly"))
     os.makedirs(os.path.join(gate.WORK, "logs"), exist_ok=True)
     base_path = gate.download_base(tok)
     ad = {"repo": repo, "subdir": subdir, "name": "c2"}

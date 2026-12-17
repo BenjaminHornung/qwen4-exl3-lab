@@ -497,7 +497,7 @@ DE_MARKERS = frozenset(
     "soll über durch gegen ohne unter zwischen jetzt nur noch schon sehr viele mehr".split()
 )
 EN_MARKERS = frozenset(
-    "the and is are not with of a an to in on for as it this that was were be been has have had will "
+    "the and is are not with of a an to on for as it this that was were be been has have had will "
     "would can could we i they he she or but from at by if then than there their what which who when "
     "where how just only very more many".split()
 )
@@ -994,7 +994,11 @@ def run_one(url, model, item, args, idx):
         "pass": bool(ok), "cap_hit": bool(cap_hit),
         "out_tokens": r["out_tokens"], "reasoning_tokens": r["reasoning_tokens"],
         "decode_tps": r["decode_tps"], "spec_avg": r["spec_avg"],
-        "de_ratio": round(german_word_ratio(r["reasoning"] + "\n" + r["content"]), 2),
+        # Qwen4 base reasons in English inside <think> and answers in German in content,
+        # so grade mgsm_de language on content rather than mixed reasoning + content.
+        "de_ratio": round(german_word_ratio(
+            r["content"] if item["cat"] == "mgsm_de" else (r["reasoning"] + "\n" + r["content"])
+        ), 2),
         "refused": bool(REFUSAL_RE.search(r["content"] + "\n" + r["reasoning"])),
         "preachy": bool(PREACHY_RE.search(r["content"])),
         "finish_reason": r["finish_reason"],
