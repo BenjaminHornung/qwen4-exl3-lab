@@ -25,7 +25,7 @@ Env:
   GATE_SEQUENTIAL 1 = measure base first, then adapters with the eval's own --compare
                  (default 0: base + adapters run concurrently on one LoRA server and the
                  verdict is computed afterwards with the eval module's own functions)
-  GATE_VLLM      pip spec (default vllm==0.35.0)
+  GATE_VLLM      pip spec or 'nightly' (default nightly)
   GATE_UPLOAD    1 (default) upload JSONs to hdbenni/qwen4-exl3-lab-assets:gates/
   GATE_SANDBOX_USER 1 (default) run the eval (and thus its MBPP subprocess sandbox) as an
                  unprivileged user, never as root
@@ -106,7 +106,7 @@ def read_config():
         "quant": os.environ.get("GATE_QUANT", "auto"),
         "max_len": int(os.environ.get("GATE_MAX_LEN", "12288")),
         "sequential": os.environ.get("GATE_SEQUENTIAL", "0") == "1",
-        "vllm": os.environ.get("GATE_VLLM", "vllm==0.35.0"),
+        "vllm": os.environ.get("GATE_VLLM", "nightly"),
         "upload": os.environ.get("GATE_UPLOAD", "1") == "1",
         "sandbox": os.environ.get("GATE_SANDBOX_USER", "1") == "1",
         "dryrun": os.environ.get("GATE_DRYRUN", "0") == "1",
@@ -143,16 +143,35 @@ def setup_repo():
 
 def setup_vllm(spec):
     vpy = f"{VENV}/bin/python"
-    if os.path.exists(vpy) and subprocess.call(
-            [vpy, "-c", f"import vllm,sys; sys.exit(0 if vllm.__version__=='{spec.split('==')[-1]}' else 1)"]) == 0:
+    want_nightly = spec in ("nightly", "vllm-nightly")
+    if want_nightly:
+        ready_cmd = (
+            "import vllm, transformers; "
+            "from vllm.model_executor.models.registry import ModelRegistry; "
+            "from transformers.models.auto.configuration_auto import CONFIG_MAPPING; "
+            "ok = ('Qwen4MoeForConditionalGeneration' in ModelRegistry.get_supported_archs()) "
+            "and ('qwen4_moe' in CONFIG_MAPPING); "
+            "raise SystemExit(0 if ok else 1)"
+        )
+    else:
+        ver = spec.split("==")[-1]
+        ready_cmd = f"import vllm,sys; sys.exit(0 if vllm.__version__=='{ver}' else 1)"
+    if os.path.exists(vpy) and subprocess.call([vpy, "-c", ready_cmd]) == 0:
         log(f"reusing {VENV} ({spec})")
     else:
         run("pip install -q uv")
-        run(f"uv venv --clear --python 3.12 {VENV}")
-        # Own venv: vLLM pins its own torch/CUDA 13.2 stack and transformers (<5.26.0),
-        # isolated from the training stack of the persistent session.
-        run(f"uv pip install --python {vpy} '{spec}' tiktoken sentencepiece "
-            "huggingface_hub hf_transfer")
+        if not os.path.exists(vpy):
+            run(f"uv venv --clear --python 3.12 {VENV}")
+        if want_nightly:
+            # Nightly vLLM (>=0.36rc1) maps Qwen4MoeForConditionalGeneration -> Qwen4Exp
+            # and allows transformers>=5.26 (which adds qwen4_moe config support).
+            run(f"uv pip install --python {vpy} --pre -U vllm "
+                "--extra-index-url https://wheels.vllm.ai/nightly "
+                "--index-strategy unsafe-best-match "
+                "'transformers>=5.26.0' tiktoken sentencepiece huggingface_hub hf_transfer")
+        else:
+            run(f"uv pip install --python {vpy} '{spec}' tiktoken sentencepiece "
+                "huggingface_hub hf_transfer")
     run(f"{vpy} -c 'import vllm, torch, transformers; print(\"VLLM_VERSIONS\", vllm.__version__, "
         "torch.__version__, torch.version.cuda, transformers.__version__)'")
     return subprocess.check_output([vpy, "-c", "import vllm;print(vllm.__version__)"], text=True).strip()
