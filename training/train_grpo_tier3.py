@@ -1095,14 +1095,150 @@ def response_mask(input_ids, prompt_len, eos_id):
     return mask
 
 
-def token_logps(model, input_ids, attention_mask, loss_mask):
-    out = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
-    # Keep the 248k-vocab tensor in bf16; only the gathered token log-probs are fp32.
-    logits = out.logits[:, :-1]
-    logp = F.log_softmax(logits, dim=-1)
-    target = input_ids[:, 1:]
-    lp = logp.gather(-1, target.unsqueeze(-1)).squeeze(-1).float()
+def _forward_row_logits(model, ids_i, attn_i, keep):
+    if keep < ids_i.shape[1]:
+        try:
+            out = model(input_ids=ids_i, attention_mask=attn_i, use_cache=False, logits_to_keep=keep)
+            return out.logits if hasattr(out, "logits") else out
+        except TypeError:
+            pass
+    out = model(input_ids=ids_i, attention_mask=attn_i, use_cache=False)
+    return out.logits if hasattr(out, "logits") else out
+
+
+def token_logps(model, input_ids, attention_mask, loss_mask, chunk_size=256):
+    """Per-token log-probs computed row-by-row and sequence-chunked to avoid 248k-vocab OOM."""
+    chunk_size = max(int(chunk_size), 1)
+    bsz, seq_len = input_ids.shape
+    if seq_len < 2:
+        return (
+            input_ids.new_zeros((bsz, 0), dtype=torch.float32),
+            loss_mask[:, 1:].to(torch.float32),
+        )
+    row_lps = []
+    for i in range(bsz):
+        ids_i = input_ids[i:i + 1]
+        attn_i = None if attention_mask is None else attention_mask[i:i + 1]
+        mask_i = loss_mask[i, 1:]
+        first_active = int(torch.nonzero(mask_i, as_tuple=False)[0].item()) if bool(mask_i.any()) else 0
+        keep = seq_len - first_active
+        full_logits = _forward_row_logits(model, ids_i, attn_i, keep)
+        if first_active > 0 and full_logits.shape[1] == keep:
+            logits_i = full_logits[0, :-1]
+            targets_i = ids_i[0, first_active + 1:]
+            pad_left = first_active
+        elif full_logits.shape[1] == seq_len:
+            logits_i = full_logits[0, :-1]
+            targets_i = ids_i[0, 1:]
+            pad_left = 0
+        else:
+            raise RuntimeError(
+                f"unexpected logits length {full_logits.shape[1]} (expected {keep} or {seq_len})"
+            )
+        del full_logits
+        chunks = []
+        n_tok = logits_i.shape[0]
+        for start in range(0, n_tok, chunk_size):
+            end = min(start + chunk_size, n_tok)
+            lc = logits_i[start:end]
+            tc = targets_i[start:end].long()
+            chunks.append((-F.cross_entropy(lc, tc, reduction="none")).float())
+        del logits_i
+        row_lp = torch.cat(chunks, dim=0) if chunks else ids_i.new_zeros((0,), dtype=torch.float32)
+        if pad_left > 0:
+            row_lp = torch.cat([row_lp.new_zeros((pad_left,)), row_lp], dim=0)
+        row_lps.append(row_lp)
+    lp = torch.stack(row_lps, dim=0)
     return lp, loss_mask[:, 1:].to(lp.dtype)
+
+
+def flatten_adapter_dir(out_dir, adapter_name="policy"):
+    """Move PEFT nested ``<out_dir>/<adapter_name>/adapter_config.json`` files up to ``out_dir``."""
+    cfg_file = os.path.join(out_dir, "adapter_config.json")
+    sub_dir = os.path.join(out_dir, adapter_name)
+    if not os.path.exists(cfg_file) and os.path.isdir(sub_dir):
+        for fname in os.listdir(sub_dir):
+            os.replace(os.path.join(sub_dir, fname), os.path.join(out_dir, fname))
+        try:
+            os.rmdir(sub_dir)
+        except OSError:
+            pass
+    return out_dir
+
+
+def _save_policy_adapter(model, out_dir):
+    try:
+        model.save_pretrained(out_dir, selected_adapters=["policy"])
+    except (TypeError, ValueError, KeyError):
+        model.save_pretrained(out_dir)
+    flatten_adapter_dir(out_dir, "policy")
+
+
+def _check_sanity_text(text):
+    clean = (text or "").strip()
+    if not clean:
+        raise RuntimeError("SANITY_COLLAPSE_DETECTED: empty generation")
+    low = clean.lower()
+    for banned in ("reference maximally", "maximally concise", "reference hint (privileged"):
+        if banned in low:
+            raise RuntimeError(f"SANITY_COLLAPSE_DETECTED: leaked teacher prompt phrase {banned!r}")
+    words = low.split()
+    if len(words) >= 4:
+        counts = Counter(tuple(words[i:i + 4]) for i in range(len(words) - 3))
+        top_shingle, top_cnt = counts.most_common(1)[0]
+        if top_cnt >= 6:
+            raise RuntimeError(
+                f"SANITY_COLLAPSE_DETECTED: 4-word shingle {' '.join(top_shingle)!r} repeated {top_cnt}x"
+            )
+
+
+@torch.no_grad()
+def run_sanity_check(model, tokenizer):
+    """Run 3 deterministic post-train generation checks; fail loudly on empty/repetitive collapse."""
+    if hasattr(model, "set_adapter") and "policy" in (getattr(model, "peft_config", {}) or {}):
+        model.set_adapter("policy")
+    prompts = [
+        "Compute (18*24 - 72) / 9 and put the integer in \\boxed{}.",
+        "Erkläre in einem kurzen deutschen Satz, was ein Cache-Hit ist.",
+        "Alice has 3 sisters and 2 brothers. How many sisters does her brother Bob have?",
+    ]
+    was_training = model.training
+    model.eval()
+    try:
+        dev = next((p.device for p in model.parameters() if p.device.type == "cuda"), None)
+        if dev is None:
+            dev = next((p.device for p in model.parameters()), torch.device("cpu"))
+        for idx, p in enumerate(prompts, 1):
+            enc = tokenizer.apply_chat_template(
+                [{"role": "user", "content": p}],
+                tokenize=True,
+                add_generation_prompt=True,
+                return_tensors="pt",
+            )
+            if hasattr(enc, "input_ids"):
+                enc = enc.input_ids
+            elif isinstance(enc, dict):
+                enc = enc["input_ids"]
+            elif not isinstance(enc, torch.Tensor):
+                enc = torch.tensor([list(enc)], dtype=torch.long)
+            enc = enc.to(dev)
+            out = model.generate(
+                input_ids=enc,
+                attention_mask=torch.ones_like(enc),
+                max_new_tokens=160,
+                do_sample=False,
+                pad_token_id=tokenizer.pad_token_id,
+            )
+            gen = out[0, enc.shape[1]:].tolist()
+            eos = tokenizer.eos_token_id
+            if eos is not None and eos in gen:
+                gen = gen[:gen.index(eos)]
+            text = tokenizer.decode(gen, skip_special_tokens=False).replace("<|endoftext|>", "")
+            log(f"[Sanity #{idx}] tokens={len(gen)} text={text[:260]!r}")
+            _check_sanity_text(text)
+    finally:
+        model.train(was_training)
+    log("[Sanity] Passed all 3 post-train generation checks.")
 
 
 @torch.no_grad()
@@ -1138,18 +1274,21 @@ def train(args):
 
     model, tokenizer = load_policy_and_ref(args)
     model.train()
-    model.gradient_checkpointing_enable()
     ref_name = "ref" if "ref" in getattr(model, "peft_config", {}) else None
     if args.ref_mode == "base":
         ref_name = None
 
     main_params, gdn_params = param_groups(model)
+    if not main_params and not gdn_params:
+        raise RuntimeError("zero trainable LoRA params")
     log(f"[Train] policy params main={sum(p.numel() for p in main_params) / 1e6:.2f}M "
         f"GDN={sum(p.numel() for p in gdn_params) / 1e6:.2f}M | ref={ref_name or 'base'}")
-    opt = torch.optim.AdamW([
-        {"params": main_params, "lr": args.lr, "weight_decay": 0.01},
-        {"params": gdn_params, "lr": args.lr * args.gdn_lr_mult, "weight_decay": 0.01},
-    ])
+    groups = []
+    if main_params:
+        groups.append({"params": main_params, "lr": args.lr, "weight_decay": 0.01})
+    if gdn_params:
+        groups.append({"params": gdn_params, "lr": args.lr * args.gdn_lr_mult, "weight_decay": 0.01})
+    opt = torch.optim.AdamW(groups)
     total_steps = math.ceil(len(examples) / args.grad_accum) * args.epochs
     if args.max_steps:
         total_steps = min(total_steps, args.max_steps)
@@ -1268,10 +1407,7 @@ def train(args):
                         f"elapsed={rec['elapsed_min']:.1f}m")
                 if args.save_every > 0 and g_step % args.save_every == 0:
                     ck = os.path.join(args.out_dir, f"ckpt-{g_step}")
-                    try:
-                        model.save_pretrained(ck, selected_adapters=["policy"])
-                    except TypeError:
-                        model.save_pretrained(ck)
+                    _save_policy_adapter(model, ck)
                     log(f"[Checkpoint] Saved {ck}")
                 if args.max_steps and g_step >= args.max_steps:
                     stop = True
@@ -1279,10 +1415,9 @@ def train(args):
         if stop:
             break
 
-    try:
-        model.save_pretrained(args.out_dir, selected_adapters=["policy"])
-    except TypeError:
-        model.save_pretrained(args.out_dir)
+    _save_policy_adapter(model, args.out_dir)
+    if not os.path.exists(os.path.join(args.out_dir, "adapter_config.json")):
+        raise RuntimeError(f"missing adapter_config.json directly in {args.out_dir}")
     tokenizer.save_pretrained(args.out_dir)
     summary = {
         "steps": g_step, "epochs": args.epochs, "elapsed_min": (time.time() - t0) / 60,
@@ -1296,6 +1431,8 @@ def train(args):
         json.dump({"config": vars(args), "summary": summary, "history": history}, f, indent=2)
     log(f"[DONE] Saved Tier-3 GRPO adapter -> {args.out_dir} in {summary['elapsed_min']:.1f} min")
     log(f"[Metrics] {json.dumps(summary)}")
+    if args.sanity_check:
+        run_sanity_check(model, tokenizer)
 
 
 # --------------------------------------------------------------------------------------
@@ -1373,6 +1510,15 @@ def self_test():
     # Held-out: GRIPS is on the strict deny list.
     assert "ellamind/grips" in DENY_DATASETS
 
+    # Sanity check rejects empty / repetitive / leaked text.
+    _check_sanity_text("The final answer is \\boxed{40}.")
+    for bad in ("", "Reference maximally concise. " * 6, "one two three four " * 6):
+        try:
+            _check_sanity_text(bad)
+            raise AssertionError(f"expected collapse rejection for {bad!r}")
+        except RuntimeError:
+            pass
+
 def dry_run(args):
     log("=== Tier-3 GRPO DRY RUN (CPU, no model/dataset download) ===")
     self_test()
@@ -1390,7 +1536,7 @@ def dry_run(args):
     log("DRY-RUN OK")
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description="Tier 3 verifiable-RL GRPO (Qwen4-35B-A3B), zero-leakage.")
     ap.add_argument("--model", default="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
     ap.add_argument("--tier2-adapter", default="", help="Tier-2 LoRA to resume from (policy + ref)")
@@ -1426,8 +1572,13 @@ def main():
     ap.add_argument("--save-every", type=int, default=20)
     ap.add_argument("--log-every", type=int, default=5)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--sanity-check", action="store_true", help="run 3 greedy sanity prompts after save")
     ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
 
     if args.dry_run:
         dry_run(args)

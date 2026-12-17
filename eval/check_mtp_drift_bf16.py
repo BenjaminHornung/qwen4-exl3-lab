@@ -39,24 +39,12 @@ sys.path.insert(0, REPO_ROOT)
 
 
 # ---------------------------------------------------------------------------
-# PLE pinning (same rule as train_thinking_lora.py)
+# PLE pinning (delegated to training.qwen4_train_common; no root "" entry)
 # ---------------------------------------------------------------------------
 def build_device_map_pin_ple_cpu(model_id: str) -> dict:
-    """Everything on cuda:0 EXCEPT the frozen PLE ngram_embedding table (CPU Host RAM)."""
-    from huggingface_hub import hf_hub_download
-    dmap = {"": 0}
-    try:
-        idx_p = hf_hub_download(model_id, "model.safetensors.index.json")
-        wm = json.load(open(idx_p))["weight_map"]
-        prefixes = sorted({".".join(k.split(".")[:-1]) for k in wm
-                           if "ngram" in k.lower() or "per_layer_token_embd" in k.lower()})
-        for p in prefixes:
-            dmap[p] = "cpu"
-            dmap[p.replace("model.language_model.", "model.")] = "cpu"
-        print(f"[DeviceMap] Pinned PLE ngram modules to CPU RAM: {prefixes}", flush=True)
-    except Exception as e:  # noqa: BLE001
-        print(f"[DeviceMap] Warning: could not inspect index ({e}); PLE stays on GPU", flush=True)
-    return dmap
+    """Explicit module-level GPU map pinning only the PLE ngram_embedding to CPU Host RAM."""
+    from training import qwen4_train_common
+    return qwen4_train_common.build_device_map_pin_ple_cpu(model_id)
 
 
 def load_bf16(model_dir: str):

@@ -89,12 +89,15 @@ def mtp_module_names(model_dir: str) -> list[str]:
 
 def load_4bit(model_dir: str):
     from transformers import AutoModelForCausalLM, BitsAndBytesConfig
+    from training.qwen4_train_common import BNB_SKIP_MODULES
+    skip_modules = list(dict.fromkeys(list(BNB_SKIP_MODULES) + mtp_module_names(model_dir)))
     bnb = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
         bnb_4bit_compute_dtype=torch.bfloat16,
-        llm_int8_skip_modules=mtp_module_names(model_dir),
+        llm_int8_enable_fp32_cpu_offload=True,
+        llm_int8_skip_modules=skip_modules,
     )
     model = AutoModelForCausalLM.from_pretrained(
         model_dir,
