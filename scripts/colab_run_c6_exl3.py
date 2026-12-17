@@ -229,7 +229,16 @@ def ensure_exllamav3() -> None:
     if importlib.util.find_spec("exllamav3") is not None:
         return
     spec = os.environ.get("C6_EXLLAMAV3_PIP", "exllamav3")
-    run(f"pip install -q {shlex.quote(spec)}")
+    try:
+        run(f"pip install -q {shlex.quote(spec)}")
+    except subprocess.CalledProcessError:
+        log(f"pip install {spec!r} failed; falling back to source build from v1.7.4")
+    if importlib.util.find_spec("exllamav3") is None:
+        run("pip install -q ninja pyyaml")
+        run(
+            'TORCH_CUDA_ARCH_LIST="12.0;9.0;8.0" pip install -q --no-build-isolation '
+            '"git+https://github.com/turboderp-org/exllamav3.git@v1.7.4"'
+        )
 
 
 def main() -> None:
@@ -252,7 +261,7 @@ def main() -> None:
         f"out_dir={out_dir} upload={upload_spec or '<none>'}"
     )
 
-    deps = "huggingface_hub safetensors"
+    deps = "huggingface_hub safetensors pyyaml"
     if measure_sens:
         deps += " 'transformers>=5.26.0'"
     run(f"pip install -q --upgrade {deps}")
@@ -276,6 +285,16 @@ def main() -> None:
     run(f"{shlex.quote(sys.executable)} -u {shlex.quote(ms_script)} --check-recipes")
 
     cal_data = os.path.join(REPO, "exl3_v5", "nariq_cal_qwen4.safetensors")
+    if not os.path.isfile(cal_data) and tok:
+        from huggingface_hub import hf_hub_download
+
+        log("downloading nariq_cal_qwen4.safetensors from hdbenni/qwen4-exl3-lab-assets")
+        cal_data = hf_hub_download(
+            "hdbenni/qwen4-exl3-lab-assets",
+            "nariq_cal_qwen4.safetensors",
+            repo_type="dataset",
+            token=tok,
+        )
     if not os.path.isfile(cal_data):
         raise FileNotFoundError(f"missing calibration file: {cal_data}")
 

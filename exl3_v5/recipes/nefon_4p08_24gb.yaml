@@ -1,0 +1,11 @@
+# Nefon-native 4.08 bpw (all_4_6) for 24 GB GPUs (RX 7900 XTX / RTX 3090 / RTX 4090)
+# 100% drop-in compatible with upstream catonooka/nefon & fork/feat/v0416-turbo (4-bit routed experts).
+# Checked by: python exl3_v5/measure_sensitivity.py --check-recipes
+target_bpw: 4.08
+head_bits: 6
+mtp_bits: 4
+tensors:
+  "*.experts.*": 4
+  "*.shared_expert.*": 6
+  "*.linear_attn.*": 6
+  "*.self_attn.*": 6
