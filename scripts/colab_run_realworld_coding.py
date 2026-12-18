@@ -38,7 +38,9 @@ ASSETS_REPO = "hdbenni/qwen4-exl3-lab-assets"
 VLLM_VENV = "/content/vllm-venv"
 VLLM_PORT = 8000
 MTP_SPEC = '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
-VALID_TARGETS = ("orig", "v1", "v2", "v3")
+VALID_TARGETS = ("orig", "v1", "v2", "v3", "v3_work")
+ADAPTER_REPO = "hdbenni/swift-qwen4-v3-adapters-private"
+WORK_LORA_SUBDIR = "realworld_coding_lora"
 
 
 def log(msg: str) -> None:
@@ -267,15 +269,99 @@ def _stop_server(p: subprocess.Popen | None) -> None:
     time.sleep(3)
 
 
+def build_work_lora_train_cmd(
+    repo: str,
+    base_model_dir: str,
+    data_jsonl: str,
+    out_dir: str,
+    *,
+    max_steps: int = 350,
+    lr: float = 2e-5,
+) -> list[str]:
+    return [
+        sys.executable,
+        "-u",
+        os.path.join(repo, "training", "train_thinking_lora.py"),
+        "--model",
+        base_model_dir,
+        "--data",
+        data_jsonl,
+        "--out-dir",
+        out_dir,
+        "--rank",
+        "32",
+        "--alpha",
+        "32",
+        "--use-rslora",
+        "--gdn-lr-mult",
+        "0.0",
+        "--lr",
+        str(lr),
+        "--epochs",
+        "2",
+        "--max-steps",
+        str(max_steps),
+        "--val-frac",
+        "0.08",
+        "--batch-size",
+        "1",
+        "--grad-accum",
+        "16",
+        "--max-len",
+        "4096",
+        "--save-every",
+        "100",
+        "--seed",
+        "2026",
+    ]
+
+
 def _resolve_target_model(target: str, hf_token: str) -> tuple[str, bool]:
     """Return (local_model_dir, cleanup_after_use)."""
-    from huggingface_hub import snapshot_download  # type: ignore
+    from huggingface_hub import HfApi, hf_hub_download, snapshot_download  # type: ignore
 
     if target == "v3":
         d = "/tmp/merged_v3_bf16"
         if os.path.isfile(os.path.join(d, "model.safetensors.index.json")):
             return d, False
         raise RuntimeError(f"Expected {d} to exist (run merge first)")
+    if target == "v3_work":
+        base_v3 = "/tmp/merged_v3_bf16"
+        if not os.path.isfile(os.path.join(base_v3, "model.safetensors.index.json")):
+            raise RuntimeError(f"Expected {base_v3} to exist before training v3_work LoRA")
+        lora_dir = "/content/v3_realworld_coding_lora"
+        if not os.path.isfile(os.path.join(lora_dir, "adapter_model.safetensors")):
+            try:
+                snap = snapshot_download(ADAPTER_REPO, allow_patterns=[f"{WORK_LORA_SUBDIR}/*"], token=hf_token)
+                src = os.path.join(snap, WORK_LORA_SUBDIR)
+                if os.path.isfile(os.path.join(src, "adapter_model.safetensors")):
+                    os.makedirs(lora_dir, exist_ok=True)
+                    shutil.copytree(src, lora_dir, dirs_exist_ok=True)
+                    log(f"restored {WORK_LORA_SUBDIR} from HF -> {lora_dir}")
+            except Exception:
+                pass
+        if not os.path.isfile(os.path.join(lora_dir, "adapter_model.safetensors")):
+            sft_fp = hf_hub_download(ASSETS_REPO, "v3_datasets/realworld_sft_v3_mix.jsonl", repo_type="dataset", token=hf_token)
+            steps = int(os.environ.get("RW_LORA_STEPS", "350"))
+            lr = float(os.environ.get("RW_LORA_LR", "2e-5"))
+            log(f"Training modular Work-Coding LoRA on {base_v3} ({steps} steps, lr={lr}, 0x GDN, r=32) ...")
+            run_cmd(build_work_lora_train_cmd(REPO, base_v3, sft_fp, lora_dir, max_steps=steps, lr=lr))
+            # Sanitize PEFT README.md before HF upload
+            rm = os.path.join(lora_dir, "README.md")
+            if os.path.isfile(rm):
+                txt = open(rm, encoding="utf-8", errors="replace").read().replace(base_v3, "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
+                open(rm, "w", encoding="utf-8").write(txt)
+            api = HfApi(token=hf_token)
+            api.create_repo(ADAPTER_REPO, repo_type="model", private=True, exist_ok=True)
+            api.upload_folder(folder_path=lora_dir, path_in_repo=WORK_LORA_SUBDIR, repo_id=ADAPTER_REPO, repo_type="model")
+            log(f"uploaded modular Work-Coding LoRA -> {ADAPTER_REPO}/{WORK_LORA_SUBDIR}")
+        merged_work = "/tmp/merged_v3_work_bf16"
+        if not os.path.isfile(os.path.join(merged_work, "model.safetensors.index.json")):
+            run_cmd([
+                sys.executable, "-u", os.path.join(REPO, "training", "merge_lora_to_bf16.py"),
+                "--base-dir", base_v3, "--lora-dir", lora_dir, "--out-dir", merged_work,
+            ])
+        return merged_work, True
     if target == "v2":
         d = "/tmp/merged_v2_bf16"
         if not os.path.isfile(os.path.join(d, "model.safetensors.index.json")):
@@ -299,19 +385,22 @@ def _resolve_target_model(target: str, hf_token: str) -> tuple[str, bool]:
 
 
 def run_dry_run() -> int:
-    targets = parse_targets("orig,v1,v2,v3")
-    assert targets == ["orig", "v1", "v2", "v3"]
+    targets = parse_targets("orig,v1,v2,v3,v3_work")
+    assert targets == ["orig", "v1", "v2", "v3", "v3_work"]
     qcmd = build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", use_spec=True)
     jcmd = build_judge_vllm_cmd("/tmp/judge_qwen3_32b")
     gcmd = build_generate_cmd(REPO, BENCH_DIR, "v3", "/tmp/v3.pred.jsonl", workers=24)
     grcmd = build_grade_cmd(REPO, BENCH_DIR, "/tmp/v3.pred.jsonl", "/tmp/v3.graded.jsonl", workers=16)
+    lcmd = build_work_lora_train_cmd(REPO, "/tmp/merged_v3_bf16", "/tmp/rw_sft.jsonl", "/tmp/out_lora", max_steps=350)
     assert "--reasoning-parser" in qcmd and '"method":"mtp"' in shlex.join(qcmd)
     assert "--language-model-only" not in jcmd and "--reasoning-parser" not in jcmd
     assert "--workers 24" in shlex.join(gcmd) and "--workers 16" in shlex.join(grcmd)
+    assert "--gdn-lr-mult 0.0" in shlex.join(lcmd) and "--rank 32" in shlex.join(lcmd)
     print("COLAB-REALWORLD DRY-RUN PASS")
     print("  targets:", targets)
     print("  qwen4_cmd:", shlex.join(qcmd))
     print("  judge_cmd:", shlex.join(jcmd))
+    print("  work_lora_cmd:", shlex.join(lcmd))
     return 0
 
 
@@ -326,7 +415,7 @@ def main() -> int:
     if not hf_token:
         raise RuntimeError("HF_TOKEN is required")
 
-    targets = parse_targets(os.environ.get("RW_TARGETS", "orig,v1,v2,v3"))
+    targets = parse_targets(os.environ.get("RW_TARGETS", "orig,v1,v2,v3,v3_work"))
     workers = int(os.environ.get("RW_WORKERS", "24"))
     judge_workers = int(os.environ.get("RW_JUDGE_WORKERS", "16"))
     judge_model = os.environ.get("RW_JUDGE_MODEL", "Qwen/Qwen3-32B")
