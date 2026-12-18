@@ -139,16 +139,19 @@ def generate_onpolicy_rollouts_vllm(repo: str, model_dir: str, prompts_jsonl: st
     gate.setup_vllm(os.environ.get("GATE_VLLM", "nightly"))
     os.makedirs(os.path.join(gate.WORK, "logs"), exist_ok=True)
     cfg = {"max_len": 8192, "spec": "mtp"}
-    srv = gate.start_vllm(model_dir, "bf16", cfg, lora_modules=None, tag="v3_rollouts")
+    srv, used = gate.start_server(cfg, model_dir, "bf16", tokenizer=model_dir, tag="v3_rollouts")
+    if srv is None:
+        raise RuntimeError("vLLM server failed to start for v3_rollouts")
+    log(f"vLLM rollout server ready (spec={used})")
     try:
         url = f"http://127.0.0.1:{gate.VLLM_PORT}"
         run(
             f"{shlex.quote(sys.executable)} -u {shlex.quote(os.path.join(repo, 'training', 'generate_tier2_rollouts.py'))} "
-            f"--url {url} --prompts {shlex.quote(prompts_jsonl)} --out {shlex.quote(out_jsonl)} "
+            f"--url {url} --model base --prompts {shlex.quote(prompts_jsonl)} --out {shlex.quote(out_jsonl)} "
             f"--n 2 --temperature 0.7 --top-p 0.95 --max-tokens 2048 --concurrency 16 --limit {limit}"
         )
     finally:
-        gate.stop_vllm(srv)
+        srv.stop()
 
 
 def run_bf16_clarity_gate_vllm(repo: str, model_dir: str, out_json: str) -> None:
@@ -156,17 +159,20 @@ def run_bf16_clarity_gate_vllm(repo: str, model_dir: str, out_json: str) -> None
     gate = _load_gate_module(repo)
     os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
     cfg = {"max_len": 8192, "spec": "mtp"}
-    srv = gate.start_vllm(model_dir, "bf16", cfg, lora_modules=None, tag="v3_clarity")
+    srv, used = gate.start_server(cfg, model_dir, "bf16", tokenizer=model_dir, tag="v3_clarity")
+    if srv is None:
+        raise RuntimeError("vLLM server failed to start for v3_clarity")
+    log(f"vLLM clarity server ready (spec={used})")
     try:
         url = f"http://127.0.0.1:{gate.VLLM_PORT}"
         run(
             f"{shlex.quote(sys.executable)} -u {shlex.quote(os.path.join(repo, 'eval', 'eval_clarity_gate.py'))} "
-            f"--url {url} --model {shlex.quote(model_dir)} --label v3_crystal_think_bf16 "
+            f"--url {url} --model base --label v3_crystal_think_bf16 "
             f"--thinking-budget 0 --max-tokens 1536 --system-preset none --out {shlex.quote(out_json)}",
             check=False,
         )
     finally:
-        gate.stop_vllm(srv)
+        srv.stop()
 
 
 def upload_folder_hf(local_dir: str, repo_id: str, subdir: str = "", private: bool = True) -> None:
