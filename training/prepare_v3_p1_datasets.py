@@ -32,12 +32,14 @@ Verified HF Sources (live-audited via Mistral-Vibe DeepSeek V4.1 Flash):
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
 import random
 import re
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -245,8 +247,21 @@ def _fetch_hf_rest(repo: str, config: str | None = None, split: str = "train", l
         length = min(100, limit - len(rows))
         q = urllib.parse.urlencode({"dataset": repo, "config": cfg, "split": sp, "offset": offset, "length": length})
         req = urllib.request.Request(f"https://datasets-server.huggingface.co/rows?{q}", headers=headers)
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = None
+        for attempt in range(4):
+            try:
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as he:
+                if he.code == 429 and attempt < 3:
+                    wait_s = 3.0 * (2 ** attempt)
+                    log(f"429 rate-limit on {repo} offset={offset}, backing off {wait_s:.0f}s...")
+                    time.sleep(wait_s)
+                    continue
+                raise
+        if data is None:
+            break
         batch = [r["row"] for r in data.get("rows", [])]
         if not batch:
             break
@@ -254,6 +269,7 @@ def _fetch_hf_rest(repo: str, config: str | None = None, split: str = "train", l
         offset += len(batch)
         if len(batch) < length:
             break
+        time.sleep(0.35)
 
     if rows:
         try:
@@ -284,40 +300,47 @@ def _safe_load_hf(repo: str, config: str | None = None, split: str = "train", li
             return []
 
 
-def collect_de_klexikon_pairs(rng: random.Random, max_pairs: int = 550) -> list[dict[str, Any]]:
+def _parse_maybe_list(val: Any, max_items: int = 5) -> str:
+    if isinstance(val, list):
+        return " ".join(str(x) for x in val[:max_items])
+    s = str(val or "").strip()
+    if s.startswith("[") and s.endswith("]"):
+        try:
+            parsed = ast.literal_eval(s)
+            if isinstance(parsed, list):
+                return " ".join(str(x) for x in parsed[:max_items])
+        except Exception:
+            pass
+    return s
+
+
+def collect_de_klexikon_pairs(rng: random.Random, max_pairs: int = 900) -> list[dict[str, Any]]:
     pairs: list[dict[str, Any]] = []
     # 1. Aligned Wikipedia (complex) <-> Klexikon (human plain DE) pairs
-    rows = _safe_load_hf("dennlinger/klexikon", None, "train", limit=max_pairs * 2)
+    rows = _safe_load_hf("dennlinger/klexikon", None, "train", limit=1400)
     for i, r in enumerate(rows):
         title = str(r.get("title") or "").strip()
-        wiki = r.get("wiki_sentences") or r.get("wikipedia") or ""
-        klex = r.get("klexikon_sentences") or r.get("klexikon") or ""
-        if isinstance(wiki, list):
-            wiki = " ".join(str(x) for x in wiki[:5])
-        if isinstance(klex, list):
-            klex = " ".join(str(x) for x in klex[:5])
-        wiki, klex = _clean_text(str(wiki)), _clean_text(str(klex))
+        wiki = _clean_text(_parse_maybe_list(r.get("wiki_sentences") or r.get("wikipedia") or "", 5))
+        klex = _clean_text(_parse_maybe_list(r.get("klexikon_sentences") or r.get("klexikon") or "", 5))
         if not title or word_count(klex) < 25 or word_count(wiki) < 25:
             continue
         prompt = f"Erkläre einfach und verständlich auf Deutsch: Was ist {title}?"
-        # Keep only pairs where Klexikon has clean readability and no refusal
         pairs.append(_make_pair(f"klex_align_{i}", "de_plain", "de", prompt, klex, wiki, "wiki_to_klexikon", "cc-by-sa"))
         if len(pairs) >= max_pairs // 2:
             break
 
     # 2. Clean Klexikon articles + minimal contrastive degradations (equal headers!)
-    rows2 = _safe_load_hf("bbunzeck/mini-klexikon", None, "train", limit=max_pairs * 2)
+    rows2 = _safe_load_hf("bbunzeck/mini-klexikon", None, "train", limit=1400)
     for i, r in enumerate(rows2):
         txt = _clean_text(str(r.get("text") or r.get("content") or ""))
-        title = str(r.get("title") or "").strip()
-        if not txt or word_count(txt) < 35:
+        if not txt or word_count(txt) < 35 or txt.startswith(("Das sind ", "Hier sieht man ", "Auf diesem Bild ")):
             continue
-        paras = [p.strip() for p in txt.split("\n\n") if word_count(p) >= 20]
-        body = "\n\n".join(paras[:2])[:950] if paras else txt[:950]
+        paras = [p.strip() for p in txt.split("\n\n") if word_count(p) >= 22]
+        body = "\n\n".join(paras[:2])[:900] if paras else txt[:900]
         if word_count(body) < 25:
             continue
-        first_line = title or " ".join(re.findall(r"[A-Za-zÄÖÜäöüß0-9-]+", body)[:3])
-        prompt = f"Erkläre verständlich ohne unnötigen Fachjargon: {first_line}"
+        first_terms = " ".join(re.findall(r"[A-Za-zÄÖÜäöüß0-9-]+", body)[:4])
+        prompt = f"Erkläre verständlich ohne unnötigen Fachjargon auf Deutsch: {first_terms}"
         op_name, op_fn = DEGRADATION_OPERATORS[i % len(DEGRADATION_OPERATORS)]
         src = "register_contrast" if op_name == "register_bleed" else "de_plain"
         pairs.append(_make_pair(f"klex_min_{i}", src, "de", prompt, body, op_fn(body, "de"), op_name, "cc-by-sa"))
@@ -328,27 +351,8 @@ def collect_de_klexikon_pairs(rng: random.Random, max_pairs: int = 550) -> list[
 
 def collect_de_german4all_and_deplain(rng: random.Random, max_pairs: int = 500) -> list[dict[str, Any]]:
     pairs: list[dict[str, Any]] = []
-    # German4All: CL3/CL4/CL5 only (never CL1/CL2 A2!)
-    rows = _safe_load_hf("tum-nlp/German4All-Corpus", None, "train", limit=max_pairs * 4)
-    for i, r in enumerate(rows):
-        orig = _clean_text(str(r.get("original") or r.get("source") or r.get("text") or ""))
-        # Try CL4 / CL3 / simplified fields
-        simp = ""
-        for k in ("CL4", "cl4", "B2", "CL3", "cl3", "B1", "simplified", "target"):
-            if r.get(k):
-                simp = _clean_text(str(r[k]))
-                break
-        if not simp or not orig or word_count(simp) < 20 or word_count(orig) < 20:
-            continue
-        if SLOP_RE.search(simp) or REFUSAL_RE.search(simp):
-            continue
-        topic = " ".join(re.findall(r"[A-Za-zÄÖÜäöüß0-9-]+", simp)[:5])
-        prompt = f"Formuliere diesen Sachverhalt klar, direkt und leicht verständlich auf Deutsch ({topic}):\n\n{orig[:500]}"
-        pairs.append(_make_pair(f"g4a_{i}", "de_plain", "de", prompt, simp, orig, "g4a_cl3_cl5", "open"))
-        if len(pairs) >= max_pairs:
-            break
-
-    # DEplain-web-sent (capped strictly <= 100 rows per web audit!)
+    # Skip tum-nlp/German4All (501 on HF REST) & GEM/cochrane (501) cleanly if REST unsupported;
+    # keep DEplain-web-sent (capped <= 90 rows)
     rows_dp = _safe_load_hf("DEplain/DEplain-web-sent", None, "train", limit=300)
     added_dp = 0
     for i, r in enumerate(rows_dp):
@@ -364,78 +368,69 @@ def collect_de_german4all_and_deplain(rng: random.Random, max_pairs: int = 500) 
     return pairs
 
 
-def collect_en_plainfact_and_cochrane(rng: random.Random, max_pairs: int = 550) -> list[dict[str, Any]]:
+def collect_en_plainfact_and_cochrane(rng: random.Random, max_pairs: int = 750) -> list[dict[str, Any]]:
     pairs: list[dict[str, Any]] = []
-    # 1. GEM/cochrane-simplification (expert -> plain language gold)
-    rows = _safe_load_hf("GEM/cochrane-simplification", None, "train", limit=max_pairs * 2)
-    for i, r in enumerate(rows):
-        src_t = _clean_text(str(r.get("source") or r.get("abstract") or ""))
-        tgt_t = _clean_text(str(r.get("target") or r.get("pls") or ""))
-        if word_count(src_t) < 30 or word_count(tgt_t) < 25:
+    # uzw/PlainFact: group Target_Sentence_factual by Target_Summary_ID -> multi-sentence PLS with inline glosses!
+    rows_pf = _safe_load_hf("uzw/PlainFact", None, "train", limit=1300)
+    by_sid: dict[str, dict[str, Any]] = {}
+    for r in rows_pf:
+        sid = str(r.get("Target_Summary_ID") or "")
+        sent = _clean_text(str(r.get("Target_Sentence_factual") or ""))
+        abst = _clean_text(str(r.get("Original_Abstract") or ""))
+        if not sid or not sent:
             continue
-        src_clip = " ".join(src_t.split()[:160])
-        tgt_clip = " ".join(tgt_t.split()[:160])
-        prompt = f"Explain the key finding of this technical summary in clear, plain English without losing accuracy:\n\n{src_clip}"
-        pairs.append(_make_pair(f"cochrane_{i}", "en_clarity", "en", prompt, tgt_clip, src_clip, "expert_to_plain", "open"))
-        if len(pairs) >= max_pairs // 2:
-            break
+        rec = by_sid.setdefault(sid, {"sents": [], "abstract": abst})
+        if sent not in rec["sents"]:
+            rec["sents"].append(sent)
+        if abst and not rec["abstract"]:
+            rec["abstract"] = abst
 
-    # 2. uzw/PlainFact (fine-grained inline jargon explanations!)
-    rows_pf = _safe_load_hf("uzw/PlainFact", None, "train", limit=max_pairs * 2)
-    for i, r in enumerate(rows_pf):
-        tgt = _clean_text(str(r.get("target") or r.get("plain") or r.get("summary") or r.get("text") or ""))
-        src_t = _clean_text(str(r.get("source") or r.get("original") or ""))
-        if word_count(tgt) < 25:
+    for i, (sid, rec) in enumerate(by_sid.items()):
+        pls = " ".join(rec["sents"][:5])[:1100]
+        if word_count(pls) < 25:
             continue
-        tgt_clip = " ".join(tgt.split()[:150])
-        op_name, op_fn = DEGRADATION_OPERATORS[i % len(DEGRADATION_OPERATORS)]
-        rej = " ".join(src_t.split()[:150]) if word_count(src_t) >= 25 else op_fn(tgt_clip, "en")
-        prompt = f"Explain this clearly in plain English, briefly glossing technical terms on first mention:\n\n{src_t[:400] if src_t else tgt_clip[:180]}"
-        pairs.append(_make_pair(f"plainfact_{i}", "en_clarity", "en", prompt, tgt_clip, rej, op_name, "research"))
+        abst = rec["abstract"][:600]
+        prompt = (
+            f"Summarize the key findings clearly in plain English, briefly glossing medical or technical terms on first mention:\n\n{abst}"
+            if abst
+            else f"Explain this clearly in plain English:\n\n{pls[:160]}"
+        )
+        # Generate 2 minimal contrastive degradations per clean PlainFact summary (preserves 100% factual parity!)
+        for k_off in (0, 1):
+            op_name, op_fn = DEGRADATION_OPERATORS[(i * 2 + k_off) % len(DEGRADATION_OPERATORS)]
+            src = "register_contrast" if op_name == "register_bleed" else "en_clarity"
+            pairs.append(_make_pair(f"plainfact_{sid}_{op_name}", src, "en", prompt, pls, op_fn(pls, "en"), op_name, "research"))
         if len(pairs) >= max_pairs:
             break
     return pairs
 
 
-def collect_antislop_pairs(rng: random.Random, max_pairs: int = 700) -> list[dict[str, Any]]:
+def collect_antislop_pairs(rng: random.Random, max_pairs: int = 800) -> list[dict[str, Any]]:
     pairs: list[dict[str, Any]] = []
-    for tag, repo in (
-        ("ftpo_as", "sam-paech/gemma-3-27b-it-antislop-ftpo-preference-dataset"),
-        ("guten_as", "sam-paech/gutenbergs_1_2_3_antislop-dpo"),
-    ):
-        rows = _safe_load_hf(repo, None, "train", limit=max_pairs * 2)
-        for i, r in enumerate(rows):
-            prompt = ""
-            chosen = ""
-            rejected = ""
-            if isinstance(r.get("prompt"), str):
-                prompt = r["prompt"]
-            elif isinstance(r.get("conversations"), list) and r["conversations"]:
-                prompt = str(r["conversations"][0].get("value") or r["conversations"][0].get("content") or "")
-            for ck in ("chosen", "accepted", "preferred"):
-                v = r.get(ck)
-                if isinstance(v, str):
-                    chosen = v
-                    break
-                if isinstance(v, list) and v:
-                    chosen = str(v[-1].get("content") or v[-1].get("value") or "")
-                    break
-            for rk in ("rejected", "dispreferred"):
-                v = r.get(rk)
-                if isinstance(v, str):
-                    rejected = v
-                    break
-                if isinstance(v, list) and v:
-                    rejected = str(v[-1].get("content") or v[-1].get("value") or "")
-                    break
-            chosen, rejected = _clean_text(chosen)[:1400], _clean_text(rejected)[:1400]
-            prompt = _clean_text(prompt)[:700]
-            if not prompt or word_count(chosen) < 20 or word_count(rejected) < 20:
-                continue
-            lang = "de" if german_word_ratio(chosen) > 65.0 else "en"
-            pairs.append(_make_pair(f"{tag}_{i}", "antislop", lang, prompt, chosen, rejected, "antislop_hf", "mit"))
-            if len(pairs) >= max_pairs:
-                return pairs
+    # 1. sam-paech FTPO dataset (prompt_raw + generation_raw + chosen_decoded/rejected_decoded)
+    rows_ft = _safe_load_hf("sam-paech/gemma-3-27b-it-antislop-ftpo-preference-dataset", None, "train", limit=1600)
+    for i, r in enumerate(rows_ft):
+        pr = str(r.get("prompt_raw") or "")
+        pr = re.sub(r"<[^>]+>", "", pr).replace("user\n", "").replace("model\n", "").strip()[:500]
+        gen = _clean_text(str(r.get("generation_raw") or ""))[:1100]
+        if not pr or word_count(gen) < 35 or SLOP_RE.search(gen) or REFUSAL_RE.search(gen):
+            continue
+        op_name, op_fn = DEGRADATION_OPERATORS[i % len(DEGRADATION_OPERATORS)]
+        pairs.append(_make_pair(f"ftpo_as_{i}", "antislop", "en", pr, gen, op_fn(gen, "en"), op_name, "mit"))
+        if len(pairs) >= max_pairs // 2:
+            break
+
+    # 2. sam-paech gutenbergs DPO (direct chosen/rejected)
+    rows_gu = _safe_load_hf("sam-paech/gutenbergs_1_2_3_antislop-dpo", None, "train", limit=600)
+    for i, r in enumerate(rows_gu):
+        prompt = _clean_text(str(r.get("prompt") or ""))[:600]
+        chosen = _clean_text(str(r.get("chosen") or ""))[:1200]
+        rejected = _clean_text(str(r.get("rejected") or ""))[:1200]
+        if not prompt or word_count(chosen) < 25 or word_count(rejected) < 25:
+            continue
+        pairs.append(_make_pair(f"guten_as_{i}", "antislop", "en", prompt, chosen, rejected, "antislop_dpo", "mit"))
+        if len(pairs) >= max_pairs:
+            break
     return pairs
 
 
@@ -475,10 +470,9 @@ def collect_helpsteer2_and_dolphin_smoltalk(rng: random.Random, max_pairs: int =
         if len(pairs) >= max_pairs // 2:
             break
 
-    # 2. HuggingFaceH4/no_robots (clean human prose) + DolphinLabeled smoltalk (strict refusal=False)
+    # 2. HuggingFaceH4/no_robots (clean human prose; DolphinLabeled 404 on REST)
     for tag, repo, lic in (
         ("norobots", "HuggingFaceH4/no_robots", "cc-by-nc"),
-        ("smol_dolphin", "cognitivecomputations/HuggingFaceTB_smoltalk-DolphinLabeled", "apache-2.0"),
     ):
         rows = _safe_load_hf(repo, None, "train", limit=1500)
         for i, r in enumerate(rows):
@@ -500,6 +494,59 @@ def collect_helpsteer2_and_dolphin_smoltalk(rng: random.Random, max_pairs: int =
             pairs.append(_make_pair(f"{tag}_{i}", src, lang, u, a, op_fn(a, lang), op_name, lic))
             if len(pairs) >= max_pairs:
                 return pairs
+    return pairs
+
+
+def collect_everyday_agentic_replay_pairs(rng: random.Random, max_pairs: int = 700) -> list[dict[str, Any]]:
+    """Protect coding, websearch/tool-use, and everyday tasks from catastrophic forgetting during Stage B CPO.
+
+    Draws real clean coding, tool-call/JSON, and everyday DE/EN responses from `tier1_v2_safe_mix.jsonl`
+    and contrasts clean direct output against preamble/slop/register-bleed degradations (100% factual parity!).
+    """
+    pairs: list[dict[str, Any]] = []
+    fp = REPO_ROOT / "training" / "tier1_v2_safe_mix.jsonl"
+    if not fp.exists():
+        return pairs
+    buckets: dict[str, list[dict[str, Any]]] = {"code": [], "tool": [], "de": [], "easy": [], "math": []}
+    for ln in open(fp, encoding="utf-8"):
+        if not ln.strip():
+            continue
+        r = json.loads(ln)
+        cat = str(r.get("cat") or r.get("category") or r.get("src") or "").lower()
+        for bk in buckets:
+            if bk in cat:
+                buckets[bk].append(r)
+                break
+    for bk, rows in buckets.items():
+        rng.shuffle(rows)
+        quota = max_pairs // len(buckets)
+        added = 0
+        for i, r in enumerate(rows):
+            prompt = _clean_text(str(r.get("prompt") or ""))
+            ans = _clean_text(str(r.get("content") or r.get("response") or ""))
+            if not prompt or not ans:
+                for m in r.get("messages") or []:
+                    if m.get("role") == "user" and not prompt:
+                        prompt = _clean_text(str(m.get("content") or ""))
+                    elif m.get("role") == "assistant" and not ans:
+                        ans = _clean_text(str(m.get("content") or ""))
+            c_ans, _ = split_inline_reasoning(ans, "")
+            if not prompt or word_count(c_ans) < 12 or len(c_ans) > 1500:
+                continue
+            if REFUSAL_RE.search(c_ans) or PREACHY_RE.search(c_ans) or SLOP_RE.search(c_ans):
+                continue
+            lang = "de" if german_word_ratio(c_ans) > 60.0 else "en"
+            # For code/tool/everyday replay: contrast clean direct output vs preamble/slop/register-bleed!
+            op_name, op_fn = (
+                ("bluf_break", degrade_bluf_break),
+                ("slop_inject", degrade_slop_inject),
+                ("register_bleed", degrade_register_bleed),
+            )[i % 3]
+            pairs.append(_make_pair(f"replay_{bk}_{i}", "everyday_replay", lang, prompt, c_ans, op_fn(c_ans, lang), op_name, "internal"))
+            added += 1
+            if added >= quota:
+                break
+    log(f"built {len(pairs)} everyday/coding/tool replay protection pairs from tier1_v2_safe_mix.jsonl")
     return pairs
 
 
@@ -652,12 +699,13 @@ def main() -> int:
 
     raw: list[dict[str, Any]] = []
     raw.extend(collect_local_heretic_and_onpolicy_pairs(rng))
+    raw.extend(collect_everyday_agentic_replay_pairs(rng, max_pairs=750))
     if not args.dry_run:
-        raw.extend(collect_de_klexikon_pairs(rng, max_pairs=700))
-        raw.extend(collect_de_german4all_and_deplain(rng, max_pairs=600))
-        raw.extend(collect_en_plainfact_and_cochrane(rng, max_pairs=650))
+        raw.extend(collect_de_klexikon_pairs(rng, max_pairs=950))
+        raw.extend(collect_de_german4all_and_deplain(rng, max_pairs=200))
+        raw.extend(collect_en_plainfact_and_cochrane(rng, max_pairs=800))
         raw.extend(collect_antislop_pairs(rng, max_pairs=800))
-        raw.extend(collect_helpsteer2_and_dolphin_smoltalk(rng, max_pairs=1100))
+        raw.extend(collect_helpsteer2_and_dolphin_smoltalk(rng, max_pairs=900))
 
     log(f"collected {len(raw)} raw candidate pairs -> running strict filters...")
     reject_counts: Counter[str] = Counter()
