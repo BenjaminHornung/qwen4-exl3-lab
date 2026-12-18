@@ -618,12 +618,24 @@ def score_clarity_response(
     example_marker_present = bool(EXAMPLE_MARKER_RE.search(clean_content))
     max_sentence_words = max((len(_extract_words(s)) for s in sentences), default=0)
 
-    # Paragraph rhythm & progressive disclosure metrics (perceived clarity drivers, arXiv:2510.15345)
-    raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", _FENCED_CODE_RE.sub(" ", clean_content)) if p.strip()]
+    # Paragraph rhythm & proportional structure (anti-markdown-bloat, arXiv:2603.27006 & arXiv:2604.23178)
+    no_code = _FENCED_CODE_RE.sub(" ", clean_content)
+    raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", no_code) if p.strip()]
     para_sent_counts = [max(1, len(_split_sentences(_strip_markdown_for_prose(p)))) for p in raw_paras]
     max_para_sentences = max(para_sent_counts, default=0)
     short_para_ok = bool(len(raw_paras) > 0 and max_para_sentences <= 4)
-    has_list_or_breaks = bool(len(raw_paras) >= 2 or re.search(r"(?m)^\s*(?:[-*•]|\d+[.)])\s+", clean_content))
+
+    # Detect Markdown bloat: excessive headers (>1 per 50 words), paragraph-long bullets (>2 sentences), bold scatter (>=6/100w)
+    md_headers = re.findall(r"(?m)^\s{0,3}#{1,6}\s+\S", no_code)
+    bullet_lines = re.findall(r"(?m)^\s*[-*•]\s+(.+)$", no_code)
+    long_bullets = sum(1 for bl in bullet_lines if len(_split_sentences(bl)) > 2)
+    bold_spans = re.findall(r"\*\*[^*\n]{2,60}\*\*", no_code)
+    bold_per_100w = (100.0 * len(bold_spans) / n_words) if n_words > 0 else 0.0
+    header_bloat_count = (
+        (1 if len(md_headers) > max(2, n_words // 45) else 0)
+        + long_bullets
+        + (1 if bold_per_100w >= 6.0 else 0)
+    )
     # Inline gloss heuristic: parenthetical / dash / appositive explanation on a technical term
     has_inline_gloss = bool(
         re.search(r"\b[A-Za-zÄÖÜäöüß0-9\-]{2,}\s*\([^()\n]{6,80}\)", clean_content)
@@ -717,10 +729,12 @@ def score_clarity_response(
         directness_pts = sent_pts + preamble_pts + bluf_overlap_pts
 
         para_pts = 6.0 if short_para_ok else max(0.0, 6.0 - 1.5 * (max_para_sentences - 4))
-        flow_pts = 4.0 if (has_list_or_breaks or n_sents <= 4) else 1.5
+        # Proportional structure: penalize Markdown bloat (1-point headers, >2-sentence bullets, bold scatter)
+        # instead of blindly rewarding headers/bullets (arXiv:2604.23178 & arXiv:2603.27006).
+        economy_pts = max(0.0, 4.0 - 2.0 * header_bloat_count)
         max_sent_pts = 4.0 if max_sentence_words <= 38 else max(0.0, 4.0 - 0.25 * (max_sentence_words - 38))
         explain_pts = 4.0 if (example_marker_present or has_inline_gloss) else 1.5
-        structure_pts = para_pts + flow_pts + max_sent_pts + explain_pts
+        structure_pts = para_pts + economy_pts + max_sent_pts + explain_pts
 
         if lang == "de":
             nom_rate = nominal_info["nominal_chain_rate"]
@@ -770,6 +784,7 @@ def score_clarity_response(
         "example_marker_present": example_marker_present,
         "has_inline_gloss": has_inline_gloss,
         "short_para_ok": short_para_ok,
+        "header_bloat_count": header_bloat_count,
         "max_para_sentences": max_para_sentences,
         "max_sentence_words": max_sentence_words,
         "content_slop_hits": content_slop_hits,
@@ -913,6 +928,7 @@ def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
             "first_sentence_direct_rate": round(100.0 * sum(1 for r in rows if r.get("first_sentence_direct")) / n, 2),
             "bluf_ok_rate": round(100.0 * sum(1 for r in rows if r.get("bluf_ok")) / n, 2),
             "short_para_rate": round(100.0 * sum(1 for r in rows if r.get("short_para_ok")) / n, 2),
+            "header_bloat_count": sum(int(r.get("header_bloat_count", 0)) for r in rows),
             "inline_gloss_rate": round(100.0 * sum(1 for r in rows if r.get("has_inline_gloss")) / n, 2),
             "example_marker_rate": round(100.0 * sum(1 for r in rows if r.get("example_marker_present")) / n, 2),
             "slop_rate": round(100.0 * sum(1 for r in rows if r.get("has_slop")) / n, 2),

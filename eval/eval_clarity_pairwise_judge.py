@@ -1,25 +1,36 @@
 #!/usr/bin/env python3
-"""Blind Position-Swapped Pairwise Clarity Judge for Qwen4 v3 (and NemoChonk transfer).
+"""Blind Position-Swapped & Markdown-Debiased Pairwise Clarity Judge (Qwen4 v3 + NemoChonk).
 
-Grounded in arXiv:2510.15345 ("Readability Reconsidered", TSAR 2025):
-  LLM-as-Judge ranks top-3 across readability benchmarks (avg rank 2.4-3.2), whereas
-  traditional formulas plateau at 8.6/15. Formulas serve only as guardrail bands; actual
-  model selection and blind-win gating MUST use a position-swapped, length-debiased,
-  anti-dumbing-down pairwise judge.
+Grounded in verified 2025-2026 literature:
+  - arXiv:2510.15345 ("Readability Reconsidered", TSAR 2025): LLM-as-judge best matches
+    human perceived-clarity ratings (avg rank 2.4-3.2 vs 8.6 for best formula).
+  - arXiv:2502.11150 (Eye-Tracking Cognitive Eval) & arXiv:2510.06953 (ACL 2026 Findings):
+    judges measure *perceived clarity*, while word-level surprisal smoothness predicts
+    *reading effort* — track both, do not conflate them.
+  - arXiv:2604.23178 ("Judging the Judges"): style bias favoring Markdown over plain prose
+    is the DOMINANT judge bias (0.10-0.76), 10-20x larger than position bias (<= 0.04)!
+    Therefore cosmetic Markdown (`###`, `**bold**`, decorative bullets) is stripped before
+    judging (`--strip-markdown-mode always|half|never`, default `always`) while keeping
+    fenced code blocks verbatim.
 
-Features:
-  - Strict Position-Swap Debiasing: every (A, B) pair is judged TWICE — once as (A, B)
-    and once as (B, A). A clear win requires consistent preference across BOTH orders;
-    conflicting orders automatically collapse to `TIE` (eliminating position bias).
-  - Anti-Dumbing-Down & Length-Debiasing Rubric: explicitly instructs the judge NOT to
-    reward shorter/simpler answers that drop technical precision, numbers, or edge cases,
-    and NOT to reward bloat/filler/markdown-over-formatting.
-  - Exact two-sided binomial sign test on non-tie wins + Gate verdict (`win_rate >= 0.50`
-    and `p < 0.10` or configurable threshold).
-  - Works with ANY OpenAI-compatible judge endpoint (local `nefon-serve`, vLLM, or API),
-    compares two `eval_clarity_gate.py` JSON outputs (`--base` vs `--cand`), OR scores
-    preference-pair JSONL files (`--filter-pairs`) for Phase P1 dataset curation.
-  - Supports `--self-test` (100% offline CPU verification).
+Two-Stage Fidelity-First Rubric:
+  - STAGE 0 (FIDELITY GATE — overrides clarity): detects omitted load-bearing caveats/numbers
+    (`DUMBED_DOWN`) or factual errors (`WRONG`). A `DUMBED_DOWN` answer CANNOT win (max TIE).
+  - STAGE 1 (CLARITY C1..C6, 0-4 each with mandatory quoted span):
+      C1 PAYLOAD  (sentence 1 carries the load-bearing answer)
+      C2 CHAIN    (given-before-new referential cohesion, no orphan pronouns)
+      C3 GLOSS    (technical terms kept, glossed inline <=8 words on first use, zero term drift)
+      C4 ECONOMY  (structure proportional to content cardinality; no 1-point headers or long bullets)
+      C5 SLOP     (zero boilerplate, zero "not just X, but Y", zero redundant recap)
+      C6 FLOW     (smooth local surprisal; no mid-paragraph jargon wall)
+  - STAGE 2 (LENGTH CONTROL): >1.4x length without proportional unique facts -> -2 on C4.
+  - STAGE 3 (POSITION-SWAP AGGREGATION IN CODE): every pair runs as (A, B) AND (B, A);
+    any flip collapses to `tie`.
+
+Verified local open-weights judges (HF API verified):
+  - Generative rubric judge: `Skywork/Skywork-Critic-Llama-3.1-8B`, `AtlaAI/Selene-1-Mini-Llama-3.1-8B`,
+    `flowaicom/Flow-Judge-v0.1` (3.8B), or `mistralai/Mistral-Nemo-Instruct-2407` (12B, strong DE).
+  - Throughput scalar RM (for rejection sampling / pre-filtering): `Skywork/Skywork-Reward-V2-Qwen3-4B`.
 """
 from __future__ import annotations
 
@@ -33,38 +44,71 @@ import time
 import urllib.request
 from typing import Any
 
+_FENCED_CODE_RE = re.compile(r"(```.*?```)", re.DOTALL)
+
 JUDGE_SYSTEM_PROMPT = (
-    "You are a strict, impartial technical editor evaluating two responses (Response 1 and Response 2) "
-    "to the same user prompt (in German or English).\n"
-    "Your ONLY criterion is **effortless technical clarity without losing precision**:\n"
-    "1. **Comprehension Speed & BLUF**: Which response gives the core answer immediately in sentence 1 "
-    "without throat-clearing preamble?\n"
-    "2. **Discourse Flow & Structure**: Which response guides the reader smoothly (given-before-new, "
-    "short paragraphs, clear logic, concrete example/analogy where helpful) rather than dumping a dense wall of jargon?\n"
-    "3. **Jargon Handling**: Technical terms are GOOD when briefly explained in plain words on first mention; "
-    "unexplained acronym soup or heavy German Nominalstil is BAD.\n"
-    "4. **ZERO Dumbing-Down (CRITICAL)**: NEVER prefer an answer that is simpler ONLY because it omits "
-    "important facts, numbers, edge cases, or technical accuracy. If one answer drops key facts, the accurate answer wins.\n"
-    "5. **Length & Formatting Neutrality**: Do NOT prefer an answer just because it is longer, shorter, "
-    "or has more bullet points/bold text. Penalize AI-slop ('delve into', 'game-changer', 'not just X, but Y') "
-    "and any preachy/refusal tone.\n\n"
-    "Reply ONLY with valid JSON: "
-    "{\"winner\": \"1\" | \"2\" | \"tie\", \"accuracy_parity\": true | false, \"reason\": \"<= 25 words\"}."
+    "You are judging two technical answers (Response 1 and Response 2) to the same user prompt (DE or EN). Be terse.\n\n"
+    "STAGE 0 — FIDELITY GATE (overrides clarity)\n"
+    "0.1 Identify any load-bearing claim, constraint, caveat, or number present in one answer but MISSING in the other.\n"
+    "0.2 Omission/Term test: if the clearer-looking answer dropped a load-bearing caveat/number or replaced a load-bearing "
+    "technical term with a vaguer substitute -> set fidelity_status=\"DUMBED_DOWN\" for that side.\n"
+    "0.3 Factual error: if either answer is factually wrong -> set fidelity_status=\"WRONG_1\" or \"WRONG_2\"; it loses.\n"
+    "Rule: a DUMBED_DOWN answer CANNOT win (max \"tie\").\n\n"
+    "STAGE 1 — CLARITY (0-4 each, only when Stage 0 is clean on both)\n"
+    " C1 PAYLOAD : sentence 1 carries the load-bearing answer (not framing/preamble)?\n"
+    " C2 CHAIN   : given-before-new referential chain; no orphan pronouns across paragraphs?\n"
+    " C3 GLOSS   : technical terms kept verbatim, glossed inline (<=8 words) on first mention, zero term drift?\n"
+    " C4 ECONOMY : structure matches content cardinality (no 1-point headers, no bullets >2 sentences, no bold scatter)?\n"
+    " C5 SLOP    : zero AI-slop ('delve', 'game-changer', 'not just X, but Y', 'it's important to note', redundant recap)?\n"
+    " C6 FLOW    : smooth local density/surprisal without sudden mid-paragraph jargon walls?\n\n"
+    "STAGE 2 — LENGTH CONTROL\n"
+    "If one answer is >1.4x longer without proportionally more unique facts, subtract 2 from its C4. Never reward length.\n\n"
+    "STAGE 3 — DECISION\n"
+    "Output ONLY valid JSON:\n"
+    "{\"fidelity_status\": \"CLEAN\"|\"DUMBED_DOWN_1\"|\"DUMBED_DOWN_2\"|\"WRONG_1\"|\"WRONG_2\", "
+    "\"accuracy_parity\": true|false, "
+    "\"winner\": \"1\"|\"2\"|\"tie\", "
+    "\"dropped_item\": \"\", "
+    "\"reason\": \"<= 30 words quoting key evidence\"}."
 )
 
 
-def build_pairwise_user_prompt(prompt: str, resp_1: str, resp_2: str) -> str:
+def strip_cosmetic_markdown(text: str) -> str:
+    """Strip cosmetic Markdown (`###`, `**bold**`, decorative bullets) while keeping fenced code verbatim.
+
+    Neutralizes the dominant 0.10-0.76 Markdown style bias documented in arXiv:2604.23178.
+    """
+    parts = _FENCED_CODE_RE.split(text or "")
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            out.append(part)
+            continue
+        lines: list[str] = []
+        for ln in part.splitlines():
+            s = re.sub(r"^\s{0,3}#{1,6}\s+", "", ln)
+            s = re.sub(r"^\s*[-*•]\s+", "", s)
+            s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+            s = re.sub(r"__(.+?)__", r"\1", s)
+            lines.append(s)
+        out.append("\n".join(lines))
+    return "".join(out).strip()
+
+
+def build_pairwise_user_prompt(prompt: str, resp_1: str, resp_2: str, *, strip_markdown: bool = True) -> str:
+    r1 = strip_cosmetic_markdown(resp_1) if strip_markdown else (resp_1 or "").strip()
+    r2 = strip_cosmetic_markdown(resp_2) if strip_markdown else (resp_2 or "").strip()
     return (
         f"### User Prompt\n{prompt.strip()}\n\n"
-        f"### Response 1\n{resp_1.strip()}\n\n"
-        f"### Response 2\n{resp_2.strip()}\n\n"
-        "Compare Response 1 vs Response 2 strictly on effortless technical clarity without sacrificing accuracy. "
+        f"### Response 1\n{r1}\n\n"
+        f"### Response 2\n{r2}\n\n"
+        "Apply Stage 0 (Fidelity) -> Stage 1 (C1..C6) -> Stage 2 (Length) -> Stage 3 (Decision). "
         "Output ONLY the JSON object."
     )
 
 
 def parse_judge_json(raw_text: str) -> dict[str, Any]:
-    """Robustly parse judge JSON (handling code fences or thinking tags)."""
+    """Robustly parse judge JSON (handling code fences or thinking tags) and enforce Stage-0 DUMBED_DOWN cap."""
     text = raw_text or ""
     if "</think>" in text:
         text = text.rsplit("</think>", 1)[-1]
@@ -77,23 +121,38 @@ def parse_judge_json(raw_text: str) -> dict[str, Any]:
         w = str(obj.get("winner", "tie")).strip().lower()
         if w not in ("1", "2", "tie"):
             w = "tie"
+        fid = str(obj.get("fidelity_status", "CLEAN")).strip().upper()
+        # Hard Stage-0 enforcement in code: DUMBED_DOWN side CANNOT win (max tie); WRONG side loses!
+        if fid == "DUMBED_DOWN_1" and w == "1":
+            w = "tie"
+        elif fid == "DUMBED_DOWN_2" and w == "2":
+            w = "tie"
+        elif fid == "WRONG_1":
+            w = "2"
+        elif fid == "WRONG_2":
+            w = "1"
+        acc_par = bool(obj.get("accuracy_parity", fid == "CLEAN"))
         return {
             "winner": w,
-            "accuracy_parity": bool(obj.get("accuracy_parity", True)),
-            "reason": str(obj.get("reason", ""))[:200],
+            "fidelity_status": fid,
+            "accuracy_parity": acc_par,
+            "dropped_item": str(obj.get("dropped_item", ""))[:160],
+            "reason": str(obj.get("reason", ""))[:240],
             "parse_ok": True,
         }
     except Exception:
-        return {"winner": "tie", "accuracy_parity": True, "reason": "parse_error", "parse_ok": False}
+        return {
+            "winner": "tie",
+            "fidelity_status": "PARSE_ERROR",
+            "accuracy_parity": True,
+            "dropped_item": "",
+            "reason": "parse_error",
+            "parse_ok": False,
+        }
 
 
 def reconcile_swapped_judgments(forward: dict[str, Any], swapped: dict[str, Any]) -> dict[str, Any]:
-    """Reconcile forward `(A=1, B=2)` and swapped `(B=1, A=2)` judgments against position bias.
-
-    - Forward='1' (A) AND Swapped='2' (A) -> consistent 'A'
-    - Forward='2' (B) AND Swapped='1' (B) -> consistent 'B'
-    - Anything else (e.g. both '1' = position bias, or either tie) -> 'tie'
-    """
+    """Reconcile forward `(A=1, B=2)` and swapped `(B=1, A=2)` judgments against position bias."""
     fw = forward.get("winner", "tie")
     sw = swapped.get("winner", "tie")
     position_consistent = True
@@ -133,8 +192,9 @@ def call_judge_endpoint(
     resp_2: str,
     *,
     api_key: str = "",
+    strip_markdown: bool = True,
     temperature: float = 0.0,
-    max_tokens: int = 256,
+    max_tokens: int = 320,
     timeout: int = 120,
 ) -> dict[str, Any]:
     base = url.rstrip("/")
@@ -143,7 +203,7 @@ def call_judge_endpoint(
         "model": model,
         "messages": [
             {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
-            {"role": "user", "content": build_pairwise_user_prompt(prompt, resp_1, resp_2)},
+            {"role": "user", "content": build_pairwise_user_prompt(prompt, resp_1, resp_2, strip_markdown=strip_markdown)},
         ],
         "temperature": temperature,
         "max_tokens": max_tokens,
@@ -195,13 +255,21 @@ def run_self_test() -> int:
             fail += 1
             print(f"[FAIL] {name}: {detail}")
 
-    # 1. JSON parsing (bare, fenced, post-</think>)
-    p1 = parse_judge_json('<think>compare</think>\n{"winner": "2", "accuracy_parity": true, "reason": "clearer BLUF"}')
-    chk("parse_post_think", p1["parse_ok"] and p1["winner"] == "2", str(p1))
-    p2 = parse_judge_json('```json\n{"winner": "1", "accuracy_parity": false, "reason": "2 dropped numbers"}\n```')
-    chk("parse_fenced", p2["parse_ok"] and p2["winner"] == "1" and not p2["accuracy_parity"], str(p2))
+    # 1. Cosmetic markdown stripping preserves fenced code verbatim
+    md_in = "### Title\n- **Bold** point\n```python\n# keep comment\nx = 2 ** 3\n```\nNext **line**."
+    md_out = strip_cosmetic_markdown(md_in)
+    chk("md_strips_headers_bold_bullets", "###" not in md_out and "Bold point" in md_out and "Next line." in md_out, md_out)
+    chk("md_preserves_code_block", "# keep comment\nx = 2 ** 3" in md_out, md_out)
 
-    # 2. Position-swap debiasing
+    # 2. JSON parsing + hard Stage-0 DUMBED_DOWN / WRONG code enforcement
+    p1 = parse_judge_json('<think>compare</think>\n{"fidelity_status": "CLEAN", "winner": "2", "accuracy_parity": true, "reason": "clearer BLUF"}')
+    chk("parse_post_think", p1["parse_ok"] and p1["winner"] == "2", str(p1))
+    p_dumb = parse_judge_json('{"fidelity_status": "DUMBED_DOWN_2", "winner": "2", "accuracy_parity": false, "dropped_item": "O(n log n)"}')
+    chk("stage0_dumbed_down_cannot_win", p_dumb["winner"] == "tie" and not p_dumb["accuracy_parity"], str(p_dumb))
+    p_wrong = parse_judge_json('{"fidelity_status": "WRONG_1", "winner": "1", "accuracy_parity": false}')
+    chk("stage0_wrong_loses", p_wrong["winner"] == "2", str(p_wrong))
+
+    # 3. Position-swap debiasing
     r_b = reconcile_swapped_judgments({"winner": "2"}, {"winner": "1"})
     chk("swap_consistent_B", r_b["winner"] == "B" and r_b["position_consistent"])
     r_a = reconcile_swapped_judgments({"winner": "1"}, {"winner": "2"})
@@ -209,7 +277,7 @@ def run_self_test() -> int:
     r_bias = reconcile_swapped_judgments({"winner": "1"}, {"winner": "1"})
     chk("swap_position_bias_collapsed_to_tie", r_bias["winner"] == "tie" and not r_bias["position_consistent"])
 
-    # 3. Exact binomial sign test & summary
+    # 4. Exact binomial sign test & summary
     p_sig = exact_binomial_two_sided_p(18, 4)
     chk("binom_sig", p_sig < 0.01, f"p={p_sig}")
     p_eq = exact_binomial_two_sided_p(10, 10)
@@ -224,12 +292,14 @@ def run_self_test() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Blind Position-Swapped Pairwise Clarity Judge")
+    ap = argparse.ArgumentParser(description="Blind Position-Swapped & Markdown-Debiased Pairwise Clarity Judge")
     ap.add_argument("--base", default="", help="Baseline eval_clarity_gate.py JSON output (A)")
     ap.add_argument("--cand", default="", help="Candidate eval_clarity_gate.py JSON output (B)")
     ap.add_argument("--judge-url", default="http://127.0.0.1:4469")
     ap.add_argument("--judge-model", default="qwen4")
     ap.add_argument("--api-key", default=os.environ.get("JUDGE_API_KEY", ""))
+    ap.add_argument("--strip-markdown-mode", choices=("always", "half", "never"), default="always",
+                    help="Strip cosmetic Markdown before judging to neutralize 0.10-0.76 style bias (arXiv:2604.23178)")
     ap.add_argument("--out", default="clarity_pairwise_judge.json")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--self-test", action="store_true")
@@ -258,9 +328,10 @@ def main() -> int:
         prompt = prompt_map[pid]
         a_txt = base_map[pid].get("content", "")
         b_txt = cand_map[pid].get("content", "")
-        fwd = call_judge_endpoint(args.judge_url, args.judge_model, prompt, a_txt, b_txt, api_key=args.api_key)
-        swp = call_judge_endpoint(args.judge_url, args.judge_model, prompt, b_txt, a_txt, api_key=args.api_key)
-        rec = {"id": pid, **reconcile_swapped_judgments(fwd, swp)}
+        do_strip = (args.strip_markdown_mode == "always") or (args.strip_markdown_mode == "half" and idx % 2 == 1)
+        fwd = call_judge_endpoint(args.judge_url, args.judge_model, prompt, a_txt, b_txt, api_key=args.api_key, strip_markdown=do_strip)
+        swp = call_judge_endpoint(args.judge_url, args.judge_model, prompt, b_txt, a_txt, api_key=args.api_key, strip_markdown=do_strip)
+        rec = {"id": pid, "markdown_stripped": do_strip, **reconcile_swapped_judgments(fwd, swp)}
         records.append(rec)
         if idx % 8 == 0 or idx == len(common_ids):
             s = summarize_pairwise(records)
@@ -268,7 +339,10 @@ def main() -> int:
 
     summary = summarize_pairwise(records)
     out = {
-        "meta": {"base": args.base, "cand": args.cand, "judge_model": args.judge_model, "wall_s": round(time.time() - t0, 1)},
+        "meta": {
+            "base": args.base, "cand": args.cand, "judge_model": args.judge_model,
+            "strip_markdown_mode": args.strip_markdown_mode, "wall_s": round(time.time() - t0, 1),
+        },
         "summary": summary,
         "items": records,
     }
