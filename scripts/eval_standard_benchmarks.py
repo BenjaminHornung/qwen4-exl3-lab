@@ -547,13 +547,14 @@ def build_aime(limit: int = 0) -> list[dict[str, Any]]:
     for i, r in enumerate(r25):
         prob = r.get("question") or r.get("problem") or ""
         ans = r.get("answer")
-        if prob and ans is not None:
+        m_ans = re.search(r"-?\d+", str(ans)) if ans is not None else None
+        if prob and m_ans:
             items.append({
                 "bench": "aime",
                 "sub": "aime2025",
                 "id": f"aime25_{i + 1}",
                 "prompt": f"{prob}\n\nPut your final integer answer inside \\boxed{{}}.",
-                "expected": int(str(ans).strip()),
+                "expected": int(m_ans.group(0)),
             })
     return items[:limit] if limit > 0 else items
 
