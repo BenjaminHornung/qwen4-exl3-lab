@@ -48,7 +48,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
-BASE_MODEL = "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic"
+BASE_MODEL = os.environ.get("GATE_BASE_MODEL", "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic").strip() or "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic"
+BASE_TAG = os.environ.get("GATE_BASE_TAG", "base").strip() or "base"
 ASSETS_REPO = "hdbenni/qwen4-exl3-lab-assets"
 REPO_URL = "https://github.com/BenjaminHornung/qwen4-exl3-lab.git"
 REPO = os.environ.get("GATE_REPO_DIR", "/tmp/qwen4-exl3-lab")
@@ -570,12 +571,12 @@ def fetch_base(tok, mode, server_tag, dst):
     """Reuse a stored colab base only if it was measured on the identical server config."""
     from huggingface_hub import hf_hub_download
     try:
-        side = json.load(open(hf_hub_download(ASSETS_REPO, f"gates/colab_base_{mode}.server.json",
+        side = json.load(open(hf_hub_download(ASSETS_REPO, f"gates/colab_{BASE_TAG}_{mode}.server.json",
                                               repo_type="dataset", token=tok), encoding="utf-8"))
         if side.get("server_tag") != server_tag:
             log(f"stored base was measured on {side.get('server_tag')} != {server_tag} -> re-measure")
             return False
-        shutil.copyfile(hf_hub_download(ASSETS_REPO, f"gates/colab_base_{mode}.json",
+        shutil.copyfile(hf_hub_download(ASSETS_REPO, f"gates/colab_{BASE_TAG}_{mode}.json",
                                         repo_type="dataset", token=tok), dst)
         log(f"reusing stored colab base ({side.get('timestamp')})")
         return True
@@ -633,7 +634,7 @@ def main():
     log(f"config: { {k: v for k, v in cfg.items()} }")
     mode = cfg["mode"]
     res_dir = os.path.join(WORK, "results")
-    base_json = os.path.join(res_dir, f"colab_base_{mode}.json")
+    base_json = os.path.join(res_dir, f"colab_{BASE_TAG}_{mode}.json")
     out_of = {ad["name"]: os.path.join(res_dir, f"colab_{ad['name']}_{mode}.json") for ad in cfg["adapters"]}
     results, api, base_measured = {}, None, False
 

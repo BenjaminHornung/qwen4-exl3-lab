@@ -393,7 +393,8 @@ def main() -> None:
         up_repo = up_repo.strip()
         up_sub = up_sub.strip("/")
         api = HfApi(token=tok)
-        api.create_repo(up_repo, exist_ok=True, private=True)
+        is_private = os.environ.get("C6_UPLOAD_PRIVATE", "0") == "1"
+        api.create_repo(up_repo, exist_ok=True, private=is_private)
         api.upload_folder(
             folder_path=out_dir,
             repo_id=up_repo,
