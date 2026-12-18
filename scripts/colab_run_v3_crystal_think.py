@@ -251,7 +251,7 @@ def main() -> int:
     # Step 0: Bootstrap training deps, sync repo & download Phase-P1 datasets
     run(
         "pip install -q --upgrade 'transformers>=5.26.0' peft bitsandbytes accelerate "
-        "huggingface_hub safetensors sentencepiece tiktoken"
+        "huggingface_hub safetensors sentencepiece tiktoken xgrammar"
     )
     if not os.path.isdir(REPO):
         run(f"git clone --depth 1 {shlex.quote(REPO_URL)} {shlex.quote(REPO)}")
