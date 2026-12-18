@@ -342,7 +342,7 @@ def _resolve_target_model(target: str, hf_token: str) -> tuple[str, bool]:
                 pass
         if not os.path.isfile(os.path.join(lora_dir, "adapter_model.safetensors")):
             sft_fp = hf_hub_download(ASSETS_REPO, "v3_datasets/realworld_sft_v3_mix.jsonl", repo_type="dataset", token=hf_token)
-            steps = int(os.environ.get("RW_LORA_STEPS", "350"))
+            steps = int(os.environ.get("RW_LORA_STEPS", "450"))
             lr = float(os.environ.get("RW_LORA_LR", "2e-5"))
             log(f"Training modular Work-Coding LoRA on {base_v3} ({steps} steps, lr={lr}, 0x GDN, r=32) ...")
             run_cmd(build_work_lora_train_cmd(REPO, base_v3, sft_fp, lora_dir, max_steps=steps, lr=lr))
