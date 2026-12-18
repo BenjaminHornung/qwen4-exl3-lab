@@ -912,6 +912,8 @@ def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
             "undefined_acronyms": sum(int(r.get("undefined_acronym_count", 0)) for r in rows),
             "first_sentence_direct_rate": round(100.0 * sum(1 for r in rows if r.get("first_sentence_direct")) / n, 2),
             "bluf_ok_rate": round(100.0 * sum(1 for r in rows if r.get("bluf_ok")) / n, 2),
+            "short_para_rate": round(100.0 * sum(1 for r in rows if r.get("short_para_ok")) / n, 2),
+            "inline_gloss_rate": round(100.0 * sum(1 for r in rows if r.get("has_inline_gloss")) / n, 2),
             "example_marker_rate": round(100.0 * sum(1 for r in rows if r.get("example_marker_present")) / n, 2),
             "slop_rate": round(100.0 * sum(1 for r in rows if r.get("has_slop")) / n, 2),
             "register_bleed_count": sum(1 for r in rows if r.get("has_register_bleed")),

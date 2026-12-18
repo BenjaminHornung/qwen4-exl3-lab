@@ -49,6 +49,10 @@ from eval.eval_clarity_gate import (  # noqa: E402
     score_clarity_response,
     split_inline_reasoning,
 )
+from eval.eval_clarity_pairwise_judge import (  # noqa: E402
+    call_judge_endpoint,
+    reconcile_swapped_judgments,
+)
 
 SOURCE_WEIGHTS: dict[str, float] = {
     "register_contrast": 0.35,
@@ -212,6 +216,27 @@ def filter_clarity_pair(
     return True, "ok"
 
 
+def judge_filter_pair(
+    row: dict[str, Any],
+    *,
+    judge_url: str,
+    judge_model: str,
+    api_key: str = "",
+) -> tuple[bool, str]:
+    """Optional position-swapped blind pairwise judge check: chosen (B) must beat rejected (A)."""
+    c_ans, _ = split_inline_reasoning(str(row.get("chosen") or ""), "")
+    r_ans, _ = split_inline_reasoning(str(row.get("rejected") or ""), "")
+    prompt = str(row.get("prompt") or "")
+    fwd = call_judge_endpoint(judge_url, judge_model, prompt, r_ans, c_ans, api_key=api_key)
+    swp = call_judge_endpoint(judge_url, judge_model, prompt, c_ans, r_ans, api_key=api_key)
+    rec = reconcile_swapped_judgments(fwd, swp)
+    if rec["winner"] != "B":
+        return False, f"judge_reject_{rec['winner']}"
+    if not rec["accuracy_parity"]:
+        return False, "judge_accuracy_parity_fail"
+    return True, "ok"
+
+
 def deduplicate_pairs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
@@ -367,6 +392,9 @@ def main() -> int:
     ap.add_argument("--min-claim-support", type=float, default=0.90)
     ap.add_argument("--allow-no-think", action="store_true")
     ap.add_argument("--no-clarity-gain-check", action="store_true")
+    ap.add_argument("--judge-url", default="", help="Optional blind position-swapped pairwise judge URL")
+    ap.add_argument("--judge-model", default="qwen4")
+    ap.add_argument("--judge-api-key", default=os.environ.get("JUDGE_API_KEY", ""))
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -393,6 +421,13 @@ def main() -> int:
         if not ok:
             reject_counts[reason] += 1
             continue
+        if args.judge_url and not args.dry_run:
+            j_ok, j_reason = judge_filter_pair(
+                r, judge_url=args.judge_url, judge_model=args.judge_model, api_key=args.judge_api_key
+            )
+            if not j_ok:
+                reject_counts[j_reason] += 1
+                continue
         item = dict(r)
         item.setdefault("system", TWO_ZONE_SYSTEM)
         src = str(item.get("source") or "register_contrast")
