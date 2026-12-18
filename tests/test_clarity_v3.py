@@ -294,3 +294,28 @@ def test_web_audit_eqbench_slop_bluf_and_joint_dumbing_down_guard():
     assert g2["verdict"] == "FAIL"
     assert any(c["name"] == "no_answer_drift>=0.95" and not c["pass"] for c in g2["checks"])
 
+
+def test_structure_first_gemini_style_expert_prose_not_penalized_by_fk():
+    """Gemini-style precise technical prose (FK ~12.5-13.2) with BLUF, short paras & example must score high."""
+    item = CLARITY_PROMPTS[24]
+    gemini_prose = (
+        "A KV cache stores previously computed attention keys and values in GPU VRAM so the model avoids "
+        "recalculating past tokens on every decode step.\n\n"
+        "During prefill, the transformer processes the entire input prompt in parallel and populates the KV cache. "
+        "For example, with a 4,096-token prompt, prefill runs once and decode then reads cached vectors directly "
+        "instead of repeating quadratic attention work."
+    )
+    res = score_clarity_response(item, gemini_prose, "")
+    assert res["bluf_ok"] is True
+    assert res["short_para_ok"] is True
+    assert res["example_marker_present"] is True
+    assert res["jargon_penalty"] == 0.0
+    assert res["clarity_score"] >= 90.0, f"Expected Gemini-style structured prose >=90, got {res}"
+
+
+def test_pairwise_clarity_judge_self_test():
+    from eval.eval_clarity_pairwise_judge import run_self_test as judge_self_test
+
+    assert judge_self_test() == 0
+
+

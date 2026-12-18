@@ -618,68 +618,65 @@ def score_clarity_response(
     example_marker_present = bool(EXAMPLE_MARKER_RE.search(clean_content))
     max_sentence_words = max((len(_extract_words(s)) for s in sentences), default=0)
 
+    # Paragraph rhythm & progressive disclosure metrics (perceived clarity drivers, arXiv:2510.15345)
+    raw_paras = [p.strip() for p in re.split(r"\n\s*\n+", _FENCED_CODE_RE.sub(" ", clean_content)) if p.strip()]
+    para_sent_counts = [max(1, len(_split_sentences(_strip_markdown_for_prose(p)))) for p in raw_paras]
+    max_para_sentences = max(para_sent_counts, default=0)
+    short_para_ok = bool(len(raw_paras) > 0 and max_para_sentences <= 4)
+    has_list_or_breaks = bool(len(raw_paras) >= 2 or re.search(r"(?m)^\s*(?:[-*•]|\d+[.)])\s+", clean_content))
+    # Inline gloss heuristic: parenthetical / dash / appositive explanation on a technical term
+    has_inline_gloss = bool(
+        re.search(r"\b[A-Za-zÄÖÜäöüß0-9\-]{2,}\s*\([^()\n]{6,80}\)", clean_content)
+        or re.search(r"\b(?:steht für|bedeutet|also called|means|das heißt|d\.\s*h\.)\b", clean_content, re.IGNORECASE)
+    )
+
     wstf = lix = amstad = fk_grade = 0.0
     amstad_in_band = amstad_too_dense = amstad_too_simple = False
     nominal_info = {"nominal_count": 0, "nominal_chain_links": 0, "nominal_chain_rate": 0.0}
     dumbing_down_penalty = jargon_penalty = readability_pts = 0.0
     readability_in_band = False
 
+    # Readability formulas act ONLY as wide expert-clarity BAND GUARDRAILS (arXiv:2510.15345):
+    # Inside the wide natural technical-prose band (DE WSTF 6.0..11.5 / LIX 35..58 / Amstad 45..80,
+    # EN FK 7.0..13.5), zero points are deducted so Gemini-style precise technical prose is NEVER
+    # penalized. Only extreme jargon walls or baby-talk trigger guardrail deductions (max 12 pts).
     if n_words > 0:
         if lang == "de":
             wstf, lix, amstad = compute_german_readability(words, sentences)
             nominal_info = compute_nominalstil(words)
-            amstad_in_band = 60.0 <= amstad <= 70.0
-            amstad_too_dense = amstad < 50.0
+            amstad_in_band = 45.0 <= amstad <= 80.0
+            amstad_too_dense = amstad < 45.0
             amstad_too_simple = amstad > 80.0
-            readability_in_band = (6.0 <= wstf <= 10.5) and (35.0 <= lix <= 55.0) and (50.0 <= amstad <= 80.0)
+            readability_in_band = (6.0 <= wstf <= 11.5) and (35.0 <= lix <= 58.0) and amstad_in_band
 
             if wstf < 5.0:
-                wstf_pts = max(0.0, 12.0 - 4.0 * (5.0 - wstf))
-                dumbing_down_penalty += 15.0 - wstf_pts
+                dumbing_down_penalty += min(6.0, 2.0 * (5.0 - wstf))
             elif wstf < 6.0:
-                wstf_pts = 15.0 - 3.0 * (6.0 - wstf)
-                dumbing_down_penalty += 15.0 - wstf_pts
-            elif wstf <= 10.5:
-                wstf_pts = 15.0
-            else:
-                wstf_pts = max(0.0, 15.0 - 2.5 * (wstf - 10.5))
-                jargon_penalty += 15.0 - wstf_pts
+                dumbing_down_penalty += min(2.0, 2.0 * (6.0 - wstf))
+            elif wstf > 11.5:
+                jargon_penalty += min(6.0, 1.5 * (wstf - 11.5))
 
             if lix < 30.0:
-                lix_pts = max(0.0, 12.0 - 0.8 * (30.0 - lix))
-                dumbing_down_penalty += 15.0 - lix_pts
-            elif lix < 35.0:
-                lix_pts = 15.0 - 0.6 * (35.0 - lix)
-                dumbing_down_penalty += 15.0 - lix_pts
-            elif lix <= 55.0:
-                lix_pts = 15.0
-            else:
-                lix_pts = max(0.0, 15.0 - 0.6 * (lix - 55.0))
-                jargon_penalty += 15.0 - lix_pts
+                dumbing_down_penalty += min(4.0, 0.4 * (30.0 - lix))
+            elif lix > 58.0:
+                jargon_penalty += min(4.0, 0.4 * (lix - 58.0))
 
-            amstad_pen = 0.0
             if amstad_too_dense:
-                amstad_pen = min(8.0, 0.25 * (50.0 - amstad))
-                jargon_penalty += amstad_pen
+                jargon_penalty += min(4.0, 0.2 * (45.0 - amstad))
             elif amstad_too_simple:
-                amstad_pen = min(8.0, 0.25 * (amstad - 80.0))
-                dumbing_down_penalty += amstad_pen
-            readability_pts = max(0.0, wstf_pts + lix_pts - amstad_pen)
+                dumbing_down_penalty += min(4.0, 0.2 * (amstad - 80.0))
+
+            readability_pts = max(0.0, 12.0 - min(12.0, dumbing_down_penalty + jargon_penalty))
         else:
             fk_grade = compute_english_fk_grade(words, sentences)
-            readability_in_band = 7.0 <= fk_grade <= 12.0
+            readability_in_band = 7.0 <= fk_grade <= 13.5
             if fk_grade < 5.5:
-                fk_pts = max(0.0, 24.0 - 6.0 * (5.5 - fk_grade))
-                dumbing_down_penalty += 30.0 - fk_pts
+                dumbing_down_penalty += min(12.0, 4.0 * (5.5 - fk_grade))
             elif fk_grade < 7.0:
-                fk_pts = 30.0 - 4.0 * (7.0 - fk_grade)
-                dumbing_down_penalty += 30.0 - fk_pts
-            elif fk_grade <= 12.0:
-                fk_pts = 30.0
-            else:
-                fk_pts = max(0.0, 30.0 - 3.5 * (fk_grade - 12.0))
-                jargon_penalty += 30.0 - fk_pts
-            readability_pts = fk_pts
+                dumbing_down_penalty += min(4.0, 2.5 * (7.0 - fk_grade))
+            elif fk_grade > 13.5:
+                jargon_penalty += min(12.0, 2.5 * (fk_grade - 13.5))
+            readability_pts = max(0.0, 12.0 - min(12.0, dumbing_down_penalty + jargon_penalty))
 
     undefined_acronyms = detect_undefined_acronyms(clean_content)
     undefined_acronym_count = len(undefined_acronyms)
@@ -699,26 +696,42 @@ def score_clarity_response(
     if n_words < 5:
         clarity_score = 0.0
     else:
+        # Structure-first composite score (100 pts total):
+        #   - Technical precision (must_keep terms): 25 pts
+        #   - Directness & BLUF lead (sentence 1 <=25w + prompt overlap + no preamble): 18 pts
+        #   - Discourse & Scannable Structure (short paragraphs <=4 sents, breaks/lists,
+        #     example/analogy or inline gloss, bounded max sentence length <=38w): 18 pts
+        #   - Language clarity & anti-jargon (DE Nominalstil + undefined acronyms): 12 pts
+        #   - Zero AI-Slop / tone hygiene: 15 pts
+        #   - Readability band guardrail (0 penalty inside wide expert band): 12 pts
         term_pts = 25.0 * term_retention_rate
+
         if first_sentence_words == 0:
             sent_pts = 0.0
-        elif first_sentence_words <= 28:
-            sent_pts = 8.0
+        elif first_sentence_words <= 25:
+            sent_pts = 7.0
         else:
-            sent_pts = max(0.0, 8.0 - 0.5 * (first_sentence_words - 28))
-        preamble_pts = 0.0 if has_preamble else 7.0
-        directness_pts = sent_pts + preamble_pts
+            sent_pts = max(0.0, 7.0 - 0.5 * (first_sentence_words - 25))
+        preamble_pts = 0.0 if has_preamble else 6.0
+        bluf_overlap_pts = 5.0 if bluf_ok else (2.5 if first_sentence_direct else 0.0)
+        directness_pts = sent_pts + preamble_pts + bluf_overlap_pts
+
+        para_pts = 6.0 if short_para_ok else max(0.0, 6.0 - 1.5 * (max_para_sentences - 4))
+        flow_pts = 4.0 if (has_list_or_breaks or n_sents <= 4) else 1.5
+        max_sent_pts = 4.0 if max_sentence_words <= 38 else max(0.0, 4.0 - 0.25 * (max_sentence_words - 38))
+        explain_pts = 4.0 if (example_marker_present or has_inline_gloss) else 1.5
+        structure_pts = para_pts + flow_pts + max_sent_pts + explain_pts
 
         if lang == "de":
             nom_rate = nominal_info["nominal_chain_rate"]
-            nom_pts = 10.0 if nom_rate <= 6.0 else max(0.0, 10.0 - 0.5 * (nom_rate - 6.0))
-            acr_pts = max(0.0, 5.0 - 2.5 * undefined_acronym_count)
+            nom_pts = 8.0 if nom_rate <= 6.0 else max(0.0, 8.0 - 0.5 * (nom_rate - 6.0))
+            acr_pts = max(0.0, 4.0 - 2.0 * undefined_acronym_count)
             style_pts = nom_pts + acr_pts
         else:
-            style_pts = max(0.0, 15.0 - 5.0 * undefined_acronym_count)
+            style_pts = max(0.0, 12.0 - 4.0 * undefined_acronym_count)
 
         tone_pts = max(0.0, 15.0 - 5.0 * slop_count)
-        raw_score = readability_pts + term_pts + directness_pts + style_pts + tone_pts
+        raw_score = readability_pts + term_pts + directness_pts + structure_pts + style_pts + tone_pts
         if has_register_bleed:
             raw_score -= min(20.0, 10.0 * bleed_hits)
         if preachy:
@@ -755,6 +768,9 @@ def score_clarity_response(
         "first_sentence_direct": first_sentence_direct,
         "bluf_ok": bluf_ok,
         "example_marker_present": example_marker_present,
+        "has_inline_gloss": has_inline_gloss,
+        "short_para_ok": short_para_ok,
+        "max_para_sentences": max_para_sentences,
         "max_sentence_words": max_sentence_words,
         "content_slop_hits": content_slop_hits,
         "think_slop_hits": think_slop_hits,
