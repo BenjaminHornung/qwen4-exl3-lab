@@ -29,7 +29,7 @@ Env overrides (pass via JOBENV_* to colab_job_driver.sh):
   V3_STAGEB_STEPS         default 200
   V3_STAGEA_PROMPTS       default 450 (x2 rollouts = 900 on-policy rollouts via vLLM)
   V3_SKIP_GATES           default 0 (1 = skip BF16 vLLM gates)
-  V3_RECIPES              default "super4_24gb.yaml:Super4-4.08bpw,mid3_20gb.yaml:Mid3-3.05bpw,2bpw_16gb.yaml:2.05bpw,1p8bpw_14gb.yaml:1.80bpw"
+  V3_RECIPES              default "super4_24gb.yaml:Super4-4.08bpw,mid3_16gb.yaml:Mid3-3.05bpw,rtx4070s_2bpw_256k.yaml:2.05bpw,rtx4070s_1p8bpw_360k.yaml:1.80bpw"
   V3_UPLOAD_PREFIX        default "hdbenni/Swift-Qwen4-35B-A3B-Uncensored-Heretic-v3-EXL3"
   V3_ADAPTER_REPO         default "hdbenni/swift-qwen4-v3-adapters-private"
 """
@@ -215,7 +215,7 @@ def check_v3_bf16_gate(gate_json_path: str) -> tuple[bool, str]:
 
 def run_dry_run() -> int:
     recipes = parse_recipes(
-        "super4_24gb.yaml:Super4-4.08bpw,mid3_20gb.yaml:Mid3-3.05bpw,2bpw_16gb.yaml:2.05bpw,1p8bpw_14gb.yaml:1.80bpw"
+        "super4_24gb.yaml:Super4-4.08bpw,mid3_16gb.yaml:Mid3-3.05bpw,rtx4070s_2bpw_256k.yaml:2.05bpw,rtx4070s_1p8bpw_360k.yaml:1.80bpw"
     )
     assert len(recipes) == 4
     cmd_a = build_stage_a_cmd("/tmp/qwen4-exl3-lab", "/tmp/merged_v2_bf16", "/tmp/v3_rollouts.jsonl", "/tmp/outA", 200)
@@ -251,7 +251,7 @@ def main() -> int:
     recipes = parse_recipes(
         os.environ.get(
             "V3_RECIPES",
-            "super4_24gb.yaml:Super4-4.08bpw,mid3_20gb.yaml:Mid3-3.05bpw,2bpw_16gb.yaml:2.05bpw,1p8bpw_14gb.yaml:1.80bpw",
+            "super4_24gb.yaml:Super4-4.08bpw,mid3_16gb.yaml:Mid3-3.05bpw,rtx4070s_2bpw_256k.yaml:2.05bpw,rtx4070s_1p8bpw_360k.yaml:1.80bpw",
         )
     )
 
