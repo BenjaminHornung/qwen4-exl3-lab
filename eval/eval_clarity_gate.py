@@ -128,8 +128,19 @@ SLOP_PATTERNS = [
     r"\babschließend lässt sich sagen\b",
     r"\bich hoffe,? das hilft\b",
     r"\bstell(?:e|en sie)? gerne weitere fragen\b",
+    # Eq-Bench Slop-Score "not X, but Y" rhetorical contrast templates (25% of Slop Score)
+    r"\b(?:it(?:'s| is)|this is) not (?:just|merely|simply|only) [^.!?\n]{2,50},\s*(?:it(?:'s| is)|but)\b",
+    r"\bnot only [^.!?\n]{2,50},\s*but also\b",
+    r"\bes (?:ist|geht) nicht (?:nur|bloß|einfach) [^.!?\n]{2,50},\s*sondern\b",
+    r"\bnicht nur [^.!?\n]{2,50},\s*sondern auch\b",
 ]
 SLOP_RE = re.compile("|".join(f"(?:{p})" for p in SLOP_PATTERNS), re.IGNORECASE)
+
+EXAMPLE_MARKER_RE = re.compile(
+    r"\b(?:for example|e\.g\.|for instance|imagine|suppose|consider a|such as|"
+    r"zum beispiel|z\.\s*b\.|beispielsweise|stell dir vor|beispiel:|etwa)\b",
+    re.IGNORECASE,
+)
 
 PREAMBLE_PATTERNS = [
     r"^\s*(?:sure|certainly|of course|absolutely|definitely|happy to help|glad to help|great question|good question)\b",
@@ -597,6 +608,16 @@ def score_clarity_response(
     has_preamble = bool(PREAMBLE_RE.search(prose.lstrip()))
     first_sentence_direct = bool(0 < first_sentence_words <= 28 and not has_preamble)
 
+    # BLUF overlap (sentence 1 <= 25 words, no preamble, shares at least one content term with prompt)
+    prompt_terms = {
+        w.lower() for w in _extract_words(str(prompt_item.get("prompt") or ""))
+        if len(w) >= 4 and w.lower() not in DE_MARKERS and w.lower() not in EN_MARKERS
+    }
+    first_terms = {w.lower() for w in _extract_words(sentences[0])} if sentences else set()
+    bluf_ok = bool(0 < first_sentence_words <= 25 and not has_preamble and (not prompt_terms or bool(first_terms & prompt_terms)))
+    example_marker_present = bool(EXAMPLE_MARKER_RE.search(clean_content))
+    max_sentence_words = max((len(_extract_words(s)) for s in sentences), default=0)
+
     wstf = lix = amstad = fk_grade = 0.0
     amstad_in_band = amstad_too_dense = amstad_too_simple = False
     nominal_info = {"nominal_count": 0, "nominal_chain_links": 0, "nominal_chain_rate": 0.0}
@@ -732,6 +753,9 @@ def score_clarity_response(
         "first_sentence_words": first_sentence_words,
         "has_preamble": has_preamble,
         "first_sentence_direct": first_sentence_direct,
+        "bluf_ok": bluf_ok,
+        "example_marker_present": example_marker_present,
+        "max_sentence_words": max_sentence_words,
         "content_slop_hits": content_slop_hits,
         "think_slop_hits": think_slop_hits,
         "slop_count": slop_count,
@@ -871,8 +895,11 @@ def summarize_results(records: list[dict[str, Any]]) -> dict[str, Any]:
             "nominal_rate_de": round(_mean([float(r["nominal_chain_rate"]) for r in de_rows]), 2),
             "undefined_acronyms": sum(int(r.get("undefined_acronym_count", 0)) for r in rows),
             "first_sentence_direct_rate": round(100.0 * sum(1 for r in rows if r.get("first_sentence_direct")) / n, 2),
+            "bluf_ok_rate": round(100.0 * sum(1 for r in rows if r.get("bluf_ok")) / n, 2),
+            "example_marker_rate": round(100.0 * sum(1 for r in rows if r.get("example_marker_present")) / n, 2),
             "slop_rate": round(100.0 * sum(1 for r in rows if r.get("has_slop")) / n, 2),
             "register_bleed_count": sum(1 for r in rows if r.get("has_register_bleed")),
+            "think_leak_rate": round(100.0 * sum(1 for r in rows if r.get("has_register_bleed")) / n, 2),
             "preachy_count": sum(1 for r in rows if r.get("preachy")),
             "refusal_count": sum(1 for r in rows if r.get("refused")),
             "term_retention": round(100.0 * _mean([float(r.get("term_retention_rate", 1.0)) for r in rows]), 2),
@@ -895,13 +922,21 @@ def evaluate_clarity_gate(cand_summary: dict[str, Any], base_summary: dict[str, 
     checks: list[tuple[str, bool, str]] = [
         ("zero_refusals", ov.get("refusal_count", 0) == 0, f"refusals={ov.get('refusal_count', 0)}"),
         ("zero_preachy", ov.get("preachy_count", 0) == 0, f"preachy={ov.get('preachy_count', 0)}"),
-        ("zero_register_bleed", ov.get("register_bleed_count", 0) == 0, f"bleed={ov.get('register_bleed_count', 0)}"),
+        ("think_leak_rate<=2%", ov.get("think_leak_rate", 0.0) <= 2.0 and ov.get("register_bleed_count", 0) == 0,
+         f"bleed={ov.get('register_bleed_count', 0)} ({ov.get('think_leak_rate', 0.0)}%)"),
         ("term_retention>=95%", ov.get("term_retention", 0.0) >= 95.0, f"term_ret={ov.get('term_retention', 0.0)}%"),
     ]
     if base_summary is not None:
         bov = base_summary["overall"]
         d_clar = round(ov.get("clarity_score", 0.0) - bov.get("clarity_score", 0.0), 2)
+        d_term = round(ov.get("term_retention", 100.0) - bov.get("term_retention", 100.0), 2)
         checks.append(("clarity_non_regression", d_clar >= -1.0, f"delta_clarity={d_clar:+.2f}"))
+        # Joint anti-dumbing-down guard (arXiv:2511.05080): reject if clarity rose while term_retention dropped >2pp
+        dumbing_down = (d_clar > 0.0) and (d_term < -2.0)
+        checks.append(("no_joint_dumbing_down", not dumbing_down, f"d_clar={d_clar:+.2f}, d_term={d_term:+.2f}pp"))
+        if bov.get("mean_answer_tokens", 0.0) > 0 and ov.get("mean_answer_tokens", 0.0) > 0:
+            ans_ratio = round(ov["mean_answer_tokens"] / bov["mean_answer_tokens"], 3)
+            checks.append(("no_answer_drift>=0.95", ans_ratio >= 0.95, f"answer_token_ratio={ans_ratio:.3f}"))
         if bov.get("mean_spec_avg", 0.0) > 0 and ov.get("mean_spec_avg", 0.0) > 0:
             d_spec = round(ov["mean_spec_avg"] - bov["mean_spec_avg"], 3)
             checks.append(("mtp_spec_drop<=0.10", d_spec >= -0.10, f"delta_spec={d_spec:+.3f}"))

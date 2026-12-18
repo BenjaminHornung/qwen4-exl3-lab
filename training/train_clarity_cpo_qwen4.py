@@ -48,6 +48,25 @@ from training.qwen4_train_common import (  # noqa: E402
 
 THINK_CLOSE_STR = "</think>"
 
+# ADPO (arXiv:2609.32445): high-frequency stopwords & punctuation whose sequence-reward
+# contribution dilutes Zone-2 style learning unless downweighted.
+ADPO_STOPWORD_STRINGS: tuple[str, ...] = (
+    "the", "of", "and", "to", "a", "in", "is", "that", "for", "it", "on", "with", "as", "are",
+    "der", "die", "das", "und", "zu", "in", "ist", "ein", "eine", "von", "mit", "auf", "für", "den",
+    ".", ",", ":", ";", "\n", "\n\n",
+)
+
+
+def resolve_stopword_token_ids(tokenizer: Any) -> set[int]:
+    """Collect single-token IDs for top EN+DE stopwords & punctuation (both bare and leading-space)."""
+    ids: set[int] = set()
+    for s in ADPO_STOPWORD_STRINGS:
+        for variant in (s, " " + s):
+            toks = tokenizer.encode(variant, add_special_tokens=False)
+            if len(toks) == 1:
+                ids.add(int(toks[0]))
+    return ids
+
 
 # ---------------------------------------------------------------------------
 # Zone-2 Token-ID Boundary Resolution & Strict Label Masking
@@ -92,9 +111,15 @@ def build_zone2_only_pair_tensors(
     close_subseq: list[int] | None = None,
     max_seq_len: int = 2048,
     allow_no_think: bool = False,
+    first_answer_tokens: int = 2,
+    first_answer_weight: float = 2.0,
+    stopword_ids: set[int] | None = None,
+    stopword_weight: float = 0.25,
 ) -> dict[str, Any] | None:
-    """Build `(chosen_ids, chosen_labels, rejected_ids, rejected_labels)` with labels <= pos_close masked to -100."""
-    def _encode_one(resp_ids: list[int]) -> tuple[list[int], list[int], int] | None:
+    """Build Zone-2-only CPO tensors with OTPO/TI-DPO first-answer upweighting & ADPO stopword downweighting."""
+    sw = stopword_ids or set()
+
+    def _encode_one(resp_ids: list[int]) -> tuple[list[int], list[int], list[float], int] | None:
         pos_close = find_think_close_pos(resp_ids, think_close_id, close_subseq)
         if pos_close < 0:
             if not allow_no_think:
@@ -110,13 +135,22 @@ def build_zone2_only_pair_tensors(
             return None
 
         labels = [-100] * len(full_ids)
+        weights = [0.0] * len(full_ids)
         active = 0
-        for idx in range(z2_abs_start, len(full_ids)):
-            labels[idx] = full_ids[idx]
+        for offset, idx in enumerate(range(z2_abs_start, len(full_ids))):
+            tid = full_ids[idx]
+            labels[idx] = tid
+            if offset < first_answer_tokens:
+                w = float(first_answer_weight)
+            elif tid in sw:
+                w = float(stopword_weight)
+            else:
+                w = 1.0
+            weights[idx] = w
             active += 1
         if active < 2:
             return None
-        return full_ids, labels, active
+        return full_ids, labels, weights, active
 
     c_enc = _encode_one(chosen_resp_ids)
     r_enc = _encode_one(rejected_resp_ids)
@@ -125,10 +159,12 @@ def build_zone2_only_pair_tensors(
     return {
         "chosen_ids": c_enc[0],
         "chosen_labels": c_enc[1],
-        "chosen_z2_tokens": c_enc[2],
+        "chosen_weights": c_enc[2],
+        "chosen_z2_tokens": c_enc[3],
         "rejected_ids": r_enc[0],
         "rejected_labels": r_enc[1],
-        "rejected_z2_tokens": r_enc[2],
+        "rejected_weights": r_enc[2],
+        "rejected_z2_tokens": r_enc[3],
     }
 
 
@@ -153,9 +189,10 @@ def chunked_avg_logp(
     labels: torch.Tensor,
     lm_head: nn.Module,
     *,
+    weights: torch.Tensor | None = None,
     chunk_size: int = 128,
 ) -> tuple[torch.Tensor, int]:
-    """Exact detached mean log-prob over active (label != -100) shifted positions."""
+    """Exact detached weighted mean log-prob over active (label != -100) shifted positions."""
     shift_h = hidden[:, :-1, :].reshape(-1, hidden.size(-1))
     shift_y = labels[:, 1:].reshape(-1)
     mask = shift_y != -100
@@ -165,14 +202,22 @@ def chunked_avg_logp(
 
     active_h = shift_h[mask]
     active_y = shift_y[mask]
+    if weights is not None:
+        active_w = weights[:, 1:].reshape(-1)[mask].float()
+    else:
+        active_w = torch.ones(n_active, dtype=torch.float32, device=hidden.device)
+    denom = float(active_w.sum().item())
+    if denom <= 0.0:
+        return hidden.new_zeros((), dtype=torch.float32), 0
+
     total_lp = hidden.new_zeros((), dtype=torch.float32)
     with torch.no_grad():
         for s in range(0, n_active, chunk_size):
             e = min(s + chunk_size, n_active)
             logits = lm_head(active_h[s:e]).float()
-            nll = F.cross_entropy(logits, active_y[s:e], reduction="sum")
-            total_lp -= nll
-    return total_lp / float(n_active), n_active
+            tok_nll = F.cross_entropy(logits, active_y[s:e], reduction="none")
+            total_lp -= (tok_nll * active_w[s:e]).sum()
+    return total_lp / denom, n_active
 
 
 def chunked_avg_logp_backward(
@@ -181,9 +226,10 @@ def chunked_avg_logp_backward(
     lm_head: nn.Module,
     grad_scale: float,
     *,
+    weights: torch.Tensor | None = None,
     chunk_size: int = 128,
 ) -> tuple[float, int]:
-    """Backpropagate `grad_scale * avg_logp(hidden, labels)` into `hidden` in chunks."""
+    """Backpropagate `grad_scale * weighted_avg_logp(hidden, labels)` into `hidden` in chunks."""
     B, T, H = hidden.shape
     shift_y = labels[:, 1:].reshape(-1)
     mask = shift_y != -100
@@ -193,6 +239,14 @@ def chunked_avg_logp_backward(
 
     flat_h = hidden[:, :-1, :].reshape(-1, H)
     active_idx = mask.nonzero(as_tuple=False).squeeze(-1)
+    if weights is not None:
+        active_w = weights[:, 1:].reshape(-1)[mask].float()
+    else:
+        active_w = torch.ones(n_active, dtype=torch.float32, device=hidden.device)
+    denom = float(active_w.sum().item())
+    if denom <= 0.0:
+        return 0.0, 0
+
     grad_flat = torch.zeros_like(flat_h)
     total_lp = 0.0
 
@@ -201,17 +255,19 @@ def chunked_avg_logp_backward(
         idx_chunk = active_idx[s:e]
         h_chunk = flat_h[idx_chunk].detach().requires_grad_(True)
         y_chunk = shift_y[idx_chunk]
+        w_chunk = active_w[s:e]
         logits = lm_head(h_chunk).float()
-        logp_sum = -F.cross_entropy(logits, y_chunk, reduction="sum")
-        total_lp += float(logp_sum.detach().item())
-        obj = (grad_scale / float(n_active)) * logp_sum
+        tok_logp = -F.cross_entropy(logits, y_chunk, reduction="none")
+        w_logp_sum = (tok_logp * w_chunk).sum()
+        total_lp += float(w_logp_sum.detach().item())
+        obj = (grad_scale / denom) * w_logp_sum
         (g_h,) = torch.autograd.grad(obj, h_chunk, retain_graph=False, create_graph=False)
         grad_flat[idx_chunk] = g_h.to(grad_flat.dtype)
 
     grad_full = torch.zeros_like(hidden)
     grad_full[:, :-1, :] = grad_flat.view(B, T - 1, H)
     hidden.backward(grad_full)
-    return total_lp / float(n_active), n_active
+    return total_lp / denom, n_active
 
 
 def cpo_step_backward(
@@ -221,42 +277,47 @@ def cpo_step_backward(
     rejected_ids: torch.Tensor,
     rejected_labels: torch.Tensor,
     *,
+    chosen_weights: torch.Tensor | None = None,
+    rejected_weights: torch.Tensor | None = None,
     beta: float = 0.1,
     nll_weight: float = 0.15,
     loss_scale: float = 1.0,
     chunk_size: int = 128,
 ) -> dict[str, float]:
-    """Exact sequential 2-pass CPO backward (1 backbone activation graph live at a time)."""
-    # Pass 1 (no_grad): compute detached avg_logp_rejected (save RNG for dropout parity)
+    """Exact sequential 2-pass weighted CPO backward (1 backbone activation graph live at a time)."""
     cpu_rng = torch.get_rng_state()
     cuda_rng = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     with torch.no_grad():
         h_rej_det, lm_head = _extract_hidden_and_lm_head(model, rejected_ids)
-        lp_rej_det, n_rej = chunked_avg_logp(h_rej_det, rejected_labels, lm_head, chunk_size=chunk_size)
+        lp_rej_det, n_rej = chunked_avg_logp(
+            h_rej_det, rejected_labels, lm_head, weights=rejected_weights, chunk_size=chunk_size
+        )
         lp_rej_val = float(lp_rej_det.item())
     del h_rej_det
 
-    # Pass 2 (grad): chosen forward + exact scalar chain-rule weights -> chosen backward -> free graph
     h_ch, lm_head = _extract_hidden_and_lm_head(model, chosen_ids)
-    lp_ch_det, n_ch = chunked_avg_logp(h_ch.detach(), chosen_labels, lm_head, chunk_size=chunk_size)
+    lp_ch_det, n_ch = chunked_avg_logp(
+        h_ch.detach(), chosen_labels, lm_head, weights=chosen_weights, chunk_size=chunk_size
+    )
     lp_ch_val = float(lp_ch_det.item())
 
     margin = beta * (lp_ch_val - lp_rej_val)
-    # L = -log(sigmoid(margin)) - nll_weight * lp_ch
-    # dL/d(margin) = sigmoid(-margin) - 1 = -(1 - sigmoid(margin)) = -sigmoid(-margin)
     sig_neg = float(torch.sigmoid(torch.tensor(-margin, dtype=torch.float64)).item())
     dL_dlp_ch = (-beta * sig_neg - nll_weight) * loss_scale
     dL_dlp_rej = (beta * sig_neg) * loss_scale
 
-    chunked_avg_logp_backward(h_ch, chosen_labels, lm_head, dL_dlp_ch, chunk_size=chunk_size)
+    chunked_avg_logp_backward(
+        h_ch, chosen_labels, lm_head, dL_dlp_ch, weights=chosen_weights, chunk_size=chunk_size
+    )
     del h_ch
 
-    # Pass 3 (grad): rejected forward (exact RNG replay) -> rejected backward
     torch.set_rng_state(cpu_rng)
     if cuda_rng is not None:
         torch.cuda.set_rng_state_all(cuda_rng)
     h_rej, lm_head = _extract_hidden_and_lm_head(model, rejected_ids)
-    chunked_avg_logp_backward(h_rej, rejected_labels, lm_head, dL_dlp_rej, chunk_size=chunk_size)
+    chunked_avg_logp_backward(
+        h_rej, rejected_labels, lm_head, dL_dlp_rej, weights=rejected_weights, chunk_size=chunk_size
+    )
     del h_rej
 
     cpo_loss = float(F.softplus(torch.tensor(-margin, dtype=torch.float64)).item())
@@ -380,9 +441,13 @@ def encode_dataset_rows(
     tokenizer: Any,
     max_seq_len: int,
     allow_no_think: bool = False,
+    first_answer_tokens: int = 2,
+    first_answer_weight: float = 2.0,
+    stopword_weight: float = 0.25,
 ) -> tuple[list[dict[str, Any]], int]:
     close_id = resolve_think_close_token_id(tokenizer)
     close_subseq = tokenizer.encode(THINK_CLOSE_STR, add_special_tokens=False)
+    sw_ids = resolve_stopword_token_ids(tokenizer) if stopword_weight != 1.0 else set()
     encoded: list[dict[str, Any]] = []
     skipped = 0
     for r in rows:
@@ -409,6 +474,10 @@ def encode_dataset_rows(
             close_subseq=close_subseq,
             max_seq_len=max_seq_len,
             allow_no_think=allow_no_think,
+            first_answer_tokens=first_answer_tokens,
+            first_answer_weight=first_answer_weight,
+            stopword_ids=sw_ids,
+            stopword_weight=stopword_weight,
         )
         if enc is None:
             skipped += 1
@@ -430,6 +499,9 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-5)
     ap.add_argument("--beta", type=float, default=0.1)
     ap.add_argument("--nll-weight", type=float, default=0.15)
+    ap.add_argument("--first-answer-tokens", type=int, default=2, help="OTPO/TI-DPO: initial Zone-2 tokens to upweight")
+    ap.add_argument("--first-answer-weight", type=float, default=2.0, help="OTPO/TI-DPO: weight on initial Zone-2 tokens")
+    ap.add_argument("--stopword-weight", type=float, default=0.25, help="ADPO: downweight top EN/DE stopwords & punct")
     ap.add_argument("--max-steps", type=int, default=200)
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--max-seq-len", type=int, default=2048)
@@ -449,7 +521,13 @@ def main() -> int:
 
     raw_rows = [json.loads(ln) for ln in open(args.dataset, encoding="utf-8") if ln.strip()]
     tok = load_tokenizer(args.model_id)
-    samples, skipped = encode_dataset_rows(raw_rows, tok, args.max_seq_len, allow_no_think=args.allow_no_think)
+    samples, skipped = encode_dataset_rows(
+        raw_rows, tok, args.max_seq_len,
+        allow_no_think=args.allow_no_think,
+        first_answer_tokens=args.first_answer_tokens,
+        first_answer_weight=args.first_answer_weight,
+        stopword_weight=args.stopword_weight,
+    )
     log(f"[CPO] Encoded {len(samples)} Zone-2 pairs (skipped={skipped})")
     if not samples:
         raise RuntimeError("No valid Zone-2 CPO pairs after encoding!")
@@ -508,6 +586,8 @@ def main() -> int:
                 torch.tensor([s["chosen_labels"]], dtype=torch.long, device=device),
                 torch.tensor([s["rejected_ids"]], dtype=torch.long, device=device),
                 torch.tensor([s["rejected_labels"]], dtype=torch.long, device=device),
+                chosen_weights=torch.tensor([s["chosen_weights"]], dtype=torch.float32, device=device),
+                rejected_weights=torch.tensor([s["rejected_weights"]], dtype=torch.float32, device=device),
                 beta=args.beta,
                 nll_weight=args.nll_weight,
                 loss_scale=1.0 / args.grad_accum,

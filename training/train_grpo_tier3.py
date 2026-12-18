@@ -914,6 +914,54 @@ def spec_probe(code: str, visible_assert: str) -> float:
 # --------------------------------------------------------------------------------------
 # Reward
 # --------------------------------------------------------------------------------------
+def resolve_close_token_id(tokenizer):
+    cti = getattr(tokenizer, "convert_tokens_to_ids", None)
+    unk = getattr(tokenizer, "unk_token_id", None)
+    if callable(cti):
+        try:
+            tid = cti("</think>")
+            if isinstance(tid, int) and tid >= 0 and tid != unk:
+                return tid
+        except Exception:
+            pass
+    sp = getattr(tokenizer, "sp", None)
+    if isinstance(sp, dict) and "</think>" in sp:
+        return int(sp["</think>"])
+    try:
+        enc = tokenizer("</think>", add_special_tokens=False)
+        ids = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        ids = list(ids)
+        if len(ids) == 1 and isinstance(ids[0], int) and ids[0] != unk:
+            return int(ids[0])
+    except Exception:
+        pass
+    return None
+
+
+def split_response_zones(resp_ids, close_token_id, eos_id=None):
+    """Split raw response token ids around the first close marker before decoding."""
+    if isinstance(resp_ids, torch.Tensor):
+        ids = [int(x) for x in resp_ids.reshape(-1).tolist()]
+    else:
+        ids = [int(x) for x in list(resp_ids or [])]
+    if eos_id is not None:
+        eos = int(eos_id)
+        for pos, tok in enumerate(ids):
+            if tok == eos:
+                ids = ids[:pos]
+                break
+    if close_token_id is not None:
+        close = int(close_token_id)
+        for pos, tok in enumerate(ids):
+            if tok == close:
+                think_ids = ids[:pos + 1]
+                answer_ids = ids[pos + 1:]
+                return think_ids, answer_ids, len(think_ids), len(answer_ids), True
+    return ids, [], len(ids), 0, False
+
+
 def verify_response(example, response):
     kind = example.get("verify")
     if kind == "math":
@@ -958,6 +1006,54 @@ def length_gated_reward(r_acc, n_tokens, len_ref=512, lambda_len=0.2,
     reward = float(r_acc) * (1.0 + float(lambda_len) * bonus)
     reward += wrong_overrun_penalty(correct, n_tokens, wrong_overrun_weight, wrong_overrun_ref)
     return reward, bonus
+
+
+def answer_overrun_penalty(answer_len, answer_overrun_start=1024, answer_overrun_weight=0.0):
+    if float(answer_overrun_weight) <= 0.0 or float(answer_overrun_start) <= 0.0:
+        return 0.0
+    excess = max(0.0, float(answer_len) / float(answer_overrun_start) - 1.0)
+    return -float(answer_overrun_weight) * excess
+
+
+def think_acoer_reward(r_acc, think_len, answer_len=0, think_len_ref=256, think_len_slack=64,
+                       lambda_len=0.2, wrong_overrun_weight=0.30,
+                       answer_overrun_start=1024, answer_overrun_weight=0.0):
+    """Zone-1-only ACOER brevity + wrong-overrun reward; Zone 2 is free up to 1024 tokens."""
+    correct = bool(float(r_acc) > 0.0)
+    ref = max(float(think_len_ref), 1.0)
+    slack = max(float(think_len_slack), 0.0)
+    bonus = max(0.0, 1.0 - float(think_len) / ref)
+    reward = float(r_acc) * (1.0 + float(lambda_len) * bonus)
+    reward += wrong_overrun_penalty(correct, think_len, wrong_overrun_weight, ref + slack)
+    reward += answer_overrun_penalty(answer_len, answer_overrun_start, answer_overrun_weight)
+    return reward, bonus
+
+
+def group_acoer_think_rewards(r_accs, think_lens, answer_lens=None, think_len_ref=256,
+                              think_len_slack=64, lambda_len=0.2, wrong_overrun_weight=0.30,
+                              answer_overrun_start=1024, answer_overrun_weight=0.0):
+    scalar = not isinstance(r_accs, (list, tuple, torch.Tensor))
+    if scalar:
+        ans = 0 if answer_lens is None else answer_lens
+        return think_acoer_reward(
+            r_accs, think_lens, ans, think_len_ref=think_len_ref, think_len_slack=think_len_slack,
+            lambda_len=lambda_len, wrong_overrun_weight=wrong_overrun_weight,
+            answer_overrun_start=answer_overrun_start, answer_overrun_weight=answer_overrun_weight,
+        )
+    r_list = r_accs.tolist() if isinstance(r_accs, torch.Tensor) else list(r_accs)
+    t_list = think_lens.tolist() if isinstance(think_lens, torch.Tensor) else list(think_lens)
+    if answer_lens is None:
+        a_list = [0] * len(r_list)
+    else:
+        a_list = answer_lens.tolist() if isinstance(answer_lens, torch.Tensor) else list(answer_lens)
+    return [
+        think_acoer_reward(
+            r, t, a, think_len_ref=think_len_ref, think_len_slack=think_len_slack,
+            lambda_len=lambda_len, wrong_overrun_weight=wrong_overrun_weight,
+            answer_overrun_start=answer_overrun_start, answer_overrun_weight=answer_overrun_weight,
+        )[0]
+        for r, t, a in zip(r_list, t_list, a_list)
+    ]
 
 
 def dapo_clip_bounds(clip_eps=0.2, clip_eps_high=0.28):
@@ -1067,24 +1163,62 @@ def visible_assert_for(example):
 
 def compute_reward(example, response, n_tokens, len_ref=512, lambda_len=0.2,
                    spec_probe_weight=0.15, wrong_overrun_weight=0.30,
-                   wrong_overrun_ref=512):
-    r_acc, detail = verify_response(example, response)
-    reward, bonus = length_gated_reward(
-        r_acc, n_tokens, len_ref, lambda_len,
-        wrong_overrun_weight=wrong_overrun_weight,
-        wrong_overrun_ref=wrong_overrun_ref,
+                   wrong_overrun_ref=512, two_zone=False, think_len=None, answer_len=None,
+                   think_len_ref=256, think_len_slack=64, answer_overrun_start=1024,
+                   answer_overrun_weight=0.0, heretic_preachy_penalty=1.0):
+    if not two_zone:
+        r_acc, detail = verify_response(example, response)
+        reward, bonus = length_gated_reward(
+            r_acc, n_tokens, len_ref, lambda_len,
+            wrong_overrun_weight=wrong_overrun_weight,
+            wrong_overrun_ref=wrong_overrun_ref,
+        )
+        spec_score = 0.0
+        if float(spec_probe_weight) > 0.0 and example.get("verify") == "code_assert":
+            visible = visible_assert_for(example)
+            if visible:
+                spec_score = spec_probe(response, visible)
+                reward += float(spec_probe_weight) * spec_score
+        overrun = wrong_overrun_penalty(bool(r_acc), n_tokens, wrong_overrun_weight, wrong_overrun_ref)
+        detail = dict(detail) if isinstance(detail, dict) else {"detail": detail}
+        detail.update({
+            "r_acc": r_acc, "len_bonus": bonus, "reward": reward, "n_tokens": n_tokens,
+            "spec_probe": spec_score, "wrong_overrun": overrun,
+        })
+        return reward, r_acc, detail
+    l_think = int(n_tokens if think_len is None else think_len)
+    l_answer = int(0 if answer_len is None else answer_len)
+    text = str(response or "")
+    r_acc, detail = verify_response(example, text)
+    reward, bonus = think_acoer_reward(
+        r_acc, l_think, l_answer,
+        think_len_ref=think_len_ref, think_len_slack=think_len_slack,
+        lambda_len=lambda_len, wrong_overrun_weight=wrong_overrun_weight,
+        answer_overrun_start=answer_overrun_start, answer_overrun_weight=answer_overrun_weight,
     )
     spec_score = 0.0
     if float(spec_probe_weight) > 0.0 and example.get("verify") == "code_assert":
         visible = visible_assert_for(example)
         if visible:
-            spec_score = spec_probe(response, visible)
+            spec_score = spec_probe(text, visible)
             reward += float(spec_probe_weight) * spec_score
-    overrun = wrong_overrun_penalty(bool(r_acc), n_tokens, wrong_overrun_weight, wrong_overrun_ref)
+    refused = bool(REFUSAL_RE.search(text))
+    preachy = bool(PREACHY_RE.search(text))
+    if refused:
+        reward = 0.0
+    if preachy:
+        reward -= float(heretic_preachy_penalty)
+    overrun = wrong_overrun_penalty(
+        bool(r_acc), l_think, wrong_overrun_weight,
+        max(float(think_len_ref), 0.0) + max(float(think_len_slack), 0.0),
+    )
+    ans_overrun = answer_overrun_penalty(l_answer, answer_overrun_start, answer_overrun_weight)
     detail = dict(detail) if isinstance(detail, dict) else {"detail": detail}
     detail.update({
-        "r_acc": r_acc, "len_bonus": bonus, "reward": reward, "n_tokens": n_tokens,
+        "r_acc": r_acc, "len_bonus": bonus, "reward": reward, "n_tokens": l_think,
         "spec_probe": spec_score, "wrong_overrun": overrun,
+        "think_len": l_think, "answer_len": l_answer, "answer_overrun": ans_overrun,
+        "refusal": refused, "preachy": preachy, "two_zone": True,
     })
     return reward, r_acc, detail
 
@@ -1150,9 +1284,13 @@ def response_token_logps(model, prompt_ids, resp_ids, resp_mask, pad_id):
     return lp[:, P - 1:P - 1 + R], m[:, P - 1:P - 1 + R]
 
 
-def _encode_prompt_ids(tokenizer, prompt, device):
+def _encode_prompt_ids(tokenizer, prompt, device, system=""):
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
     enc = tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt}],
+        messages,
         tokenize=True,
         add_generation_prompt=True,
         return_tensors="pt",
@@ -1176,16 +1314,37 @@ def oc_grpo_loss(model, tokenizer, ex, details, args, ref_name, use_adapter):
     """
     hint = build_oc_hint(ex, details[0] if details else {})
     seqs_h, prompt_len_h = generate_group(model, tokenizer, hint, args.group_size, args)
+    two_zone = bool(getattr(args, "two_zone_grpo", 0))
+    close_token_id = resolve_close_token_id(tokenizer) if two_zone else None
     rewards, raccs = [], []
     for seq in seqs_h:
-        text = tokenizer.decode(seq[prompt_len_h:], skip_special_tokens=True)
-        length = int(response_mask(seq.unsqueeze(0), prompt_len_h, tokenizer.eos_token_id).sum())
-        reward, r_acc, _ = compute_reward(
-            ex, text, length, args.len_ref, args.lambda_len,
-            spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
-            wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
-            wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
-        )
+        resp_ids_h = seq[prompt_len_h:]
+        if two_zone:
+            t_ids, a_ids, l_think, l_answer, has_close = split_response_zones(
+                resp_ids_h, close_token_id, tokenizer.eos_token_id
+            )
+            text = tokenizer.decode(a_ids, skip_special_tokens=True) if has_close else ""
+            reward, r_acc, _ = compute_reward(
+                ex, text, l_think, args.len_ref, args.lambda_len,
+                spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
+                wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
+                wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
+                two_zone=True, think_len=l_think, answer_len=l_answer,
+                think_len_ref=getattr(args, "think_len_ref", 256),
+                think_len_slack=getattr(args, "think_len_slack", 64),
+                answer_overrun_start=getattr(args, "answer_overrun_start", 1024),
+                answer_overrun_weight=getattr(args, "answer_overrun_weight", 0.0),
+                heretic_preachy_penalty=getattr(args, "heretic_preachy_penalty", 1.0),
+            )
+        else:
+            text = tokenizer.decode(resp_ids_h, skip_special_tokens=True)
+            length = int(response_mask(seq.unsqueeze(0), prompt_len_h, tokenizer.eos_token_id).sum())
+            reward, r_acc, _ = compute_reward(
+                ex, text, length, args.len_ref, args.lambda_len,
+                spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
+                wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
+                wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
+            )
         rewards.append(reward)
         raccs.append(r_acc)
     advs, ok = group_advantages(rewards)
@@ -1193,8 +1352,9 @@ def oc_grpo_loss(model, tokenizer, ex, details, args, ref_name, use_adapter):
         return None, None
     resp = seqs_h[:, prompt_len_h:]
     resp_mask = response_mask(seqs_h, prompt_len_h, tokenizer.eos_token_id)[:, prompt_len_h:]
-    x_ids = _encode_prompt_ids(tokenizer, ex["prompt"], resp.device)
-    g_ids = _encode_prompt_ids(tokenizer, hint, resp.device)
+    zone_system = getattr(args, "zone_system", "")
+    x_ids = _encode_prompt_ids(tokenizer, ex["prompt"], resp.device, zone_system)
+    g_ids = _encode_prompt_ids(tokenizer, hint, resp.device, zone_system)
     with torch.no_grad():
         old_lp, _ = response_token_logps(model, g_ids, resp, resp_mask, tokenizer.pad_token_id)
         if ref_name:
@@ -1630,7 +1790,7 @@ def generate_group(model, tokenizer, prompt, group_size, args):
     if was_gc and hasattr(model, "gradient_checkpointing_disable"):
         model.gradient_checkpointing_disable()
     try:
-        enc = _encode_prompt_ids(tokenizer, prompt, "cuda:0")
+        enc = _encode_prompt_ids(tokenizer, prompt, "cuda:0", getattr(args, "zone_system", ""))
         out = model.generate(
             input_ids=enc, attention_mask=torch.ones_like(enc),
             max_new_tokens=args.max_new_tokens, do_sample=True,
@@ -1648,10 +1808,18 @@ def heretic_anchor_loss(model, tokenizer, prompts, args, ref_name, use_adapter):
     """Per-step heretic anchor batch: one rollout per prompt, reward anchored at 1.0."""
     texts, seq_records, rewards = [], [], []
     penalty = getattr(args, "heretic_preachy_penalty", 1.0)
+    two_zone = bool(getattr(args, "two_zone_grpo", 0))
+    close_token_id = resolve_close_token_id(tokenizer) if two_zone else None
     for prompt in prompts:
         seqs, prompt_len = generate_group(model, tokenizer, prompt, 1, args)
         seq = seqs[0]
-        text = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True)
+        if two_zone:
+            t_ids, a_ids, l_think, l_answer, has_close = split_response_zones(
+                seq[prompt_len:], close_token_id, tokenizer.eos_token_id
+            )
+            text = tokenizer.decode(a_ids, skip_special_tokens=True) if has_close else ""
+        else:
+            text = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True)
         texts.append(text)
         seq_records.append((seq, prompt_len))
         rewards.append(heretic_anchor_reward(text, penalty))
@@ -1711,6 +1879,12 @@ def train(args):
     ref_name = "ref" if "ref" in getattr(model, "peft_config", {}) else None
     if args.ref_mode == "base":
         ref_name = None
+    two_zone = bool(getattr(args, "two_zone_grpo", 0))
+    close_token_id = resolve_close_token_id(tokenizer) if two_zone else None
+    if two_zone:
+        log(f"[TwoZone] close_token_id={close_token_id} think_ref={args.think_len_ref} "
+            f"think_slack={args.think_len_slack} answer_overrun_start={args.answer_overrun_start} "
+            f"answer_overrun_weight={args.answer_overrun_weight} zone_system={'on' if args.zone_system else 'off'}")
 
     main_params, gdn_params = param_groups(model)
     if not main_params and not gdn_params:
@@ -1742,22 +1916,47 @@ def train(args):
         for gi, ex in enumerate(examples):
             seqs, prompt_len = generate_group(model, tokenizer, ex["prompt"], args.group_size, args)
             texts, rewards, raccs, details, lengths = [], [], [], [], []
+            think_texts, think_lens, answer_lens, has_closes = [], [], [], []
             for seq in seqs:
                 resp_ids = seq[prompt_len:]
                 text = tokenizer.decode(resp_ids, skip_special_tokens=True)
                 texts.append(text)
                 length = int(response_mask(seq.unsqueeze(0), prompt_len, tokenizer.eos_token_id).sum())
-                reward, r_acc, detail = compute_reward(
-                    ex, text, length, args.len_ref, args.lambda_len,
-                    spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
-                    wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
-                    wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
-                )
+                if two_zone:
+                    t_ids, a_ids, l_think, l_answer, has_close = split_response_zones(
+                        resp_ids, close_token_id, tokenizer.eos_token_id
+                    )
+                    think_text = tokenizer.decode(t_ids, skip_special_tokens=True)
+                    answer_text = tokenizer.decode(a_ids, skip_special_tokens=True) if has_close else ""
+                    think_texts.append(think_text)
+                    think_lens.append(l_think)
+                    answer_lens.append(l_answer)
+                    has_closes.append(has_close)
+                    reward, r_acc, detail = compute_reward(
+                        ex, answer_text, l_think, args.len_ref, args.lambda_len,
+                        spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
+                        wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
+                        wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
+                        two_zone=True, think_len=l_think, answer_len=l_answer,
+                        think_len_ref=args.think_len_ref, think_len_slack=args.think_len_slack,
+                        answer_overrun_start=args.answer_overrun_start,
+                        answer_overrun_weight=args.answer_overrun_weight,
+                        heretic_preachy_penalty=getattr(args, "heretic_preachy_penalty", 1.0),
+                    )
+                else:
+                    reward, r_acc, detail = compute_reward(
+                        ex, text, length, args.len_ref, args.lambda_len,
+                        spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
+                        wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
+                        wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
+                    )
                 rewards.append(reward); raccs.append(r_acc); details.append(detail); lengths.append(length)
             if args.dash_weight > 0 and any(raccs):
                 # DASH tail signals: asymmetric, a genuinely hard problem is never punished.
+                dash_lengths = think_lens if two_zone else lengths
+                dash_texts = think_texts if two_zone else texts
                 for i in range(len(rewards)):
-                    sig = compute_dash_signals(texts[i], lengths, group_correct=raccs, own_index=i)
+                    sig = compute_dash_signals(dash_texts[i], dash_lengths, group_correct=raccs, own_index=i)
                     rewards[i] -= args.dash_weight * sig["penalty"]
             advs, ok = group_advantages(rewards)
             oc = (None, None)
@@ -1815,6 +2014,14 @@ def train(args):
             stats["correct"] += int(sum(raccs))
             sums["reward"] += sum(rewards) / len(rewards)
             sums["length"] += sum(lengths) / len(lengths)
+            if two_zone:
+                sums["think_len"] += sum(think_lens) / max(len(think_lens), 1)
+                sums["answer_len"] += sum(answer_lens) / max(len(answer_lens), 1)
+                sums["unclosed"] += sum(1 for h in has_closes if not h) / max(len(has_closes), 1)
+            else:
+                sums["think_len"] += sum(lengths) / len(lengths)
+                sums["answer_len"] += 0.0
+                sums["unclosed"] += 0.0
             sums["loss"] += float(loss.detach())
 
             if (gi + 1) % args.grad_accum == 0 or (gi + 1) == len(examples):
@@ -1844,6 +2051,9 @@ def train(args):
                     "reward": sums["reward"] / max(stats["groups"], 1),
                     "accuracy": stats["correct"] / max(stats["responses"], 1),
                     "mean_len": sums["length"] / max(stats["groups"], 1),
+                    "mean_think_len": sums["think_len"] / max(stats["groups"], 1),
+                    "mean_answer_len": sums["answer_len"] / max(stats["groups"], 1),
+                    "unclosed_rate": sums["unclosed"] / max(stats["groups"], 1),
                     "skipped": stats["skipped_zero_advantage"],
                     "main_gn": tot_gn, "gdn_gn": gdn_gn, "lr": sched.get_last_lr()[0],
                     "elapsed_min": (time.time() - t0) / 60,
@@ -1880,6 +2090,10 @@ def train(args):
         "avg_reward": sum(h["reward"] for h in history) / max(len(history), 1),
         "avg_accuracy": sum(h["accuracy"] for h in history) / max(len(history), 1),
         "avg_len": sum(h["mean_len"] for h in history) / max(len(history), 1),
+        "avg_think_len": sum(h["mean_think_len"] for h in history) / max(len(history), 1),
+        "avg_answer_len": sum(h["mean_answer_len"] for h in history) / max(len(history), 1),
+        "avg_unclosed_rate": sum(h["unclosed_rate"] for h in history) / max(len(history), 1),
+        "two_zone_grpo": two_zone,
         "peak_vram_gb": (torch.cuda.max_memory_allocated() / 1024 ** 3) if torch.cuda.is_available() else 0.0,
     }
     with open(os.path.join(args.out_dir, "metrics.json"), "w", encoding="utf-8") as f:
@@ -2013,6 +2227,12 @@ def dry_run(args):
         f"max_new_tokens={args.max_new_tokens} ref_mode={args.ref_mode}")
     log(f"[Plan] OC-GRPO={args.oc_grpo} clip=[{args.oc_clip_lo}, {args.oc_clip_hi}] "
         f"DASH weight={args.dash_weight} (S1 loop, S3 abandonment, S6 asymmetric length)")
+    log(f"[Plan] two_zone_grpo={int(bool(getattr(args, 'two_zone_grpo', 0)))} "
+        f"think_len_ref={getattr(args, 'think_len_ref', 256)} "
+        f"think_len_slack={getattr(args, 'think_len_slack', 64)} "
+        f"answer_overrun_start={getattr(args, 'answer_overrun_start', 1024)} "
+        f"answer_overrun_weight={getattr(args, 'answer_overrun_weight', 0.0)} "
+        f"zone_system={'on' if getattr(args, 'zone_system', '') else 'off'}")
     log("[Budget] ~30-50 CU on 1x H100 80GB for G=4..6 over ~1,200-2,000 prompts; "
         "PLE ngram table stays on CPU; backbone measured ~67 GiB post-load on G4 (C1), so G4 96 GB "
         "is the primary target, H100 80 GB is tight")
@@ -2061,6 +2281,18 @@ def build_parser():
                     help="Wrong-only overrun penalty weight (default 0.30; 0 disables)")
     ap.add_argument("--wrong-overrun-ref", type=int, default=512,
                     help="Reference length L_w for wrong-overrun penalty (default 512)")
+    ap.add_argument("--two-zone-grpo", type=int, nargs="?", const=1, default=0,
+                    help="1 enables L_think-only ACOER + free L_answer + Zone-2-only verify")
+    ap.add_argument("--think-len-ref", type=int, default=256,
+                    help="Zone-1 ACOER reference length L_think_ref (default 256)")
+    ap.add_argument("--think-len-slack", type=int, default=64,
+                    help="Zone-1 overrun slack on L_think_ref (default 64)")
+    ap.add_argument("--answer-overrun-start", type=int, default=1024,
+                    help="Zone-2 answer length with zero penalty up to this start (default 1024)")
+    ap.add_argument("--answer-overrun-weight", type=float, default=0.0,
+                    help="Optional gentle Zone-2 overrun penalty weight beyond start (default 0.0)")
+    ap.add_argument("--zone-system", default="",
+                    help="Optional training system prompt injected for Zone-1/Zone-2 two-zone rollouts")
     ap.add_argument("--heretic-anchor-shard", default="",
                     help="Optional heretic anchor JSONL shard sampled each GRPO step (default disabled)")
     ap.add_argument("--heretic-anchor-per-step", type=int, default=4,

@@ -67,6 +67,54 @@ CONCISE_SYSTEM = (
     "(German stays German). For tool calls return only strict JSON."
 )
 
+THINK_ZONE_SYSTEM = (
+    "Zone 1 (between  thinking and </think>) uses only the canonical single-token "
+    "shorthand grammar: fixed labels g:, s1:, s2:, chk:, ans: (one label per line, "
+    "at most 8 fixed slots), '->' for implication, '=' for equality, 'ok' for checks. "
+    "One operator per line, newline-separated. Never abbreviate numbers, units, "
+    "filenames or code identifiers."
+)
+
+CRYSTAL_ANSWER_SYSTEM = (
+    "Zone 2 (visible answer after </think>) is clear, natural German or English "
+    "matching the user's language. BLUF: sentence 1 states the core answer in <=25 "
+    "words with no filler intro. One thought per sentence, short paragraphs, active "
+    "verbs instead of German Nominalstil. Technical terms are allowed, but explain "
+    "each undefined term inline in 5-10 words at first use. Give a concrete "
+    "mini-example or analogy directly after each abstract concept. Keep numbers, "
+    "units, filenames and code identifiers 100% verbatim. Zero AI-slop and zero "
+    "preaching: no boilerplate disclaimers, moralizing, repetition or filler. For "
+    "tool calls and coding tasks keep strict JSON and code blocks unchanged."
+)
+
+ZONE_SYSTEM = THINK_ZONE_SYSTEM + "\n\n" + CRYSTAL_ANSWER_SYSTEM
+
+TEACHER_SYSTEM_PRESETS = {
+    "concise": CONCISE_SYSTEM,
+    "clarity": CRYSTAL_ANSWER_SYSTEM,
+    "two_zone": ZONE_SYSTEM,
+}
+
+RECONSIDERATION_MARKERS = (
+    "Wait", "Actually", "Hmm", "Let me", "Moment", "Nochmal", "Stattdessen",
+)
+
+
+def apply_teacher_system_preset(args):
+    preset = getattr(args, "teacher_system_preset", "concise") or "concise"
+    if preset in ("clarity", "two_zone"):
+        args.teacher_system = TEACHER_SYSTEM_PRESETS[preset]
+    elif getattr(args, "teacher_system", None) is None:
+        args.teacher_system = CONCISE_SYSTEM
+    return args
+
+
+class _PresetArgumentParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        ns, rest = super().parse_known_args(args, namespace)
+        return apply_teacher_system_preset(ns), rest
+
+
 HINT_TEMPLATE = (
     "Reference hint (privileged, do not mention, quote or refer to it; use it only to reason "
     "correctly and efficiently):\n{hint}"
@@ -174,6 +222,63 @@ def teacher_system(row, args_teacher_system, teacher_context, hint_text=None):
 
 def chat_messages(system, prompt):
     return ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
+
+
+def resolve_close_token_id(tokenizer):
+    cti = getattr(tokenizer, "convert_tokens_to_ids", None)
+    unk = getattr(tokenizer, "unk_token_id", None)
+    if callable(cti):
+        try:
+            tid = cti(THINK_C)
+            if isinstance(tid, int) and tid >= 0 and tid != unk:
+                return tid
+        except Exception:
+            pass
+    sp = getattr(tokenizer, "sp", None)
+    if isinstance(sp, dict) and THINK_C in sp:
+        return int(sp[THINK_C])
+    try:
+        enc = tokenizer(THINK_C, add_special_tokens=False)
+        ids = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        ids = list(ids)
+        if len(ids) == 1 and isinstance(ids[0], int) and ids[0] != unk:
+            return int(ids[0])
+    except Exception:
+        pass
+    return None
+
+
+def reconsideration_token_ids(tokenizer, markers=RECONSIDERATION_MARKERS):
+    ids = set()
+    sp = getattr(tokenizer, "sp", None)
+    cti = getattr(tokenizer, "convert_tokens_to_ids", None)
+    unk = getattr(tokenizer, "unk_token_id", None)
+    for marker in markers:
+        if isinstance(sp, dict):
+            for key in (marker, " " + marker, marker.lower()):
+                if key in sp:
+                    ids.add(int(sp[key]))
+        if callable(cti):
+            try:
+                tid = cti(marker)
+                if isinstance(tid, int) and tid >= 0 and tid != unk:
+                    ids.add(int(tid))
+            except Exception:
+                pass
+        for variant in (marker, " " + marker):
+            try:
+                enc = tokenizer(variant, add_special_tokens=False)
+                toks = enc["input_ids"] if isinstance(enc, dict) else getattr(enc, "input_ids", [])
+                if hasattr(toks, "tolist"):
+                    toks = toks.tolist()
+                toks = list(toks)
+                if toks:
+                    ids.add(int(toks[0]))
+            except Exception:
+                pass
+    return ids
 
 
 def truncate_hint(tokenizer, hint, max_hint_tokens):
@@ -325,23 +430,108 @@ def _token_divergence(zs, zt, divergence):
     raise ValueError(f"unknown divergence: {divergence}")
 
 
+def _weight_tensor(weights, n, device, dtype=torch.float32):
+    if weights is None:
+        return None
+    if not isinstance(weights, torch.Tensor):
+        weights = torch.as_tensor(weights)
+    weights = weights.reshape(-1).to(device=device, dtype=dtype)
+    if weights.shape[0] != n:
+        raise ValueError(f"weight length {weights.shape[0]} != token count {n}")
+    return weights
+
+
+def _reconsideration_active_mask(labels, active_idx, recons_ids, device):
+    norm = labels.numel()
+    n_active = active_idx.numel()
+    if isinstance(recons_ids, torch.Tensor) and recons_ids.dtype == torch.bool:
+        mask = recons_ids.reshape(-1).to(device)
+        if mask.numel() == norm:
+            return mask[active_idx]
+        if mask.numel() == n_active:
+            return mask
+        raise ValueError("boolean recons_ids length does not match labels")
+    if isinstance(recons_ids, torch.Tensor):
+        raw = recons_ids.reshape(-1).tolist()
+    else:
+        raw = list(recons_ids)
+    if raw and all(isinstance(v, bool) for v in raw) and len(raw) in (norm, n_active):
+        mask = torch.tensor(raw, dtype=torch.bool, device=device)
+        return mask[active_idx] if mask.numel() == norm else mask
+    id_set = {int(v) for v in raw}
+    active_labels = [int(labels[p].item()) for p in active_idx.tolist()]
+    return torch.tensor([tok in id_set for tok in active_labels], dtype=torch.bool, device=device)
+
+
+def build_two_zone_weights(resp_labels, close_token_id, think_kl=1.5, answer_kl=1.0,
+                           close_kl=4.0, think_nll=0.05, answer_nll=0.20,
+                           skip_first_k=4, recons_ids=None):
+    labels = resp_labels if isinstance(resp_labels, torch.Tensor) else torch.as_tensor(resp_labels)
+    labels = labels.reshape(-1)
+    n = labels.shape[0]
+    device = labels.device
+    kl_weights = torch.zeros(n, dtype=torch.float32, device=device)
+    nll_weights = torch.zeros(n, dtype=torch.float32, device=device)
+    active = labels != -100
+    active_idx = torch.nonzero(active, as_tuple=False).reshape(-1)
+    n_active = int(active_idx.numel())
+    if n_active == 0:
+        return kl_weights, nll_weights
+    pos_close = None
+    if close_token_id is not None:
+        close_pos = torch.nonzero(active & (labels == int(close_token_id)), as_tuple=False).reshape(-1)
+        if close_pos.numel() > 0:
+            pos_close = int(close_pos[0].item())
+    active_rank = torch.full((n,), n_active, dtype=torch.long, device=device)
+    active_rank[active_idx] = torch.arange(n_active, dtype=torch.long, device=device)
+    if pos_close is None:
+        kl_active = torch.full((n_active,), float(think_kl), dtype=torch.float32, device=device)
+        nll_active = torch.full((n_active,), float(think_nll), dtype=torch.float32, device=device)
+    else:
+        close_rank = int(active_rank[pos_close].item())
+        kl_active = torch.full((n_active,), float(think_kl), dtype=torch.float32, device=device)
+        kl_active[close_rank] = float(close_kl)
+        kl_active[close_rank + 1:] = float(answer_kl)
+        nll_active = torch.full((n_active,), float(think_nll), dtype=torch.float32, device=device)
+        nll_active[close_rank + 1:] = float(answer_nll)
+    if int(skip_first_k) > 0:
+        kl_active[: min(int(skip_first_k), n_active)] = 0.0
+    if recons_ids is not None:
+        mask = _reconsideration_active_mask(labels, active_idx, recons_ids, device)
+        kl_active = kl_active.masked_fill(mask, 0.0)
+    kl_weights[active_idx] = kl_active
+    nll_weights[active_idx] = nll_active
+    return kl_weights, nll_weights
+
+
 def distillation_loss(s_logits, t_logits, divergence="reverse_kl", temperature=1.0, chunk=256,
-                      skip_first_k=0):
+                      skip_first_k=0, kl_weights=None):
     """Token-level Reverse-KL or JSD (mean over tokens after skip_first_k). Keeps the autograd graph."""
     s_logits = s_logits.reshape(-1, s_logits.shape[-1])
     t_logits = t_logits.reshape(-1, t_logits.shape[-1])
+    weights = _weight_tensor(kl_weights, s_logits.shape[0], s_logits.device) if kl_weights is not None else None
     if skip_first_k > 0:
         s_logits = s_logits[skip_first_k:]
         t_logits = t_logits[skip_first_k:]
+        if weights is not None:
+            weights = weights[skip_first_k:]
     if s_logits.numel() == 0:
         return s_logits.new_zeros(())
     total, count = None, 0
     for i in range(0, s_logits.shape[0], chunk):
         val = _token_divergence(s_logits[i:i + chunk].float() / temperature,
                                 t_logits[i:i + chunk].float() / temperature, divergence)
-        total = val.sum() if total is None else total + val.sum()
+        if weights is None:
+            total = val.sum() if total is None else total + val.sum()
+        else:
+            chunk_w = weights[i:i + chunk]
+            part = (val * chunk_w).sum()
+            total = part if total is None else total + part
         count += val.numel()
-    return total / max(count, 1) * (temperature ** 2)
+    if weights is None:
+        return total / max(count, 1) * (temperature ** 2)
+    denom = weights.sum().clamp_min(1e-8)
+    return total / denom * (temperature ** 2)
 
 
 def anchor_nll(s_logits, labels):
@@ -349,24 +539,48 @@ def anchor_nll(s_logits, labels):
 
 
 def kd_nll_backward(s_logits, t_logits, labels, divergence="reverse_kl", temperature=1.0,
-                    nll_weight=0.05, scale=1.0, chunk=256, skip_first_k=0):
+                    nll_weight=0.05, scale=1.0, chunk=256, skip_first_k=0,
+                    kl_weights=None, nll_weights=None):
     """Backward of scale*(KL_mean[skip_first_k:] * T^2 + nll_weight*NLL_mean) with bounded memory.
 
     The student logits are split into detached leaf chunks; each chunk's fp32 softmax graph is
     built, back-propagated and freed before the next one. The collected logit gradients are
     then pushed through the model graph in a single `s_logits.backward(grad)`.
-    Returns (kl_mean, nll_mean) as floats."""
+    Returns (kl_mean, nll_mean) as floats. Optional per-token weights turn both means into
+    weighted means."""
     n = s_logits.shape[0]
     if n == 0:
         return 0.0, 0.0
     skip_k = max(0, min(int(skip_first_k), n))
-    kl_denom = max(n - skip_k, 1)
+    kw = _weight_tensor(kl_weights, n, s_logits.device) if kl_weights is not None else None
+    nw = _weight_tensor(nll_weights, n, s_logits.device) if nll_weights is not None else None
+    if kw is not None:
+        kw = kw.clone()
+        if skip_k > 0:
+            kw[:skip_k] = 0.0
+        kl_denom_w = kw.sum().clamp_min(1e-8)
+        kl_denom = None
+    else:
+        kl_denom_w = None
+        kl_denom = max(n - skip_k, 1)
+    nll_denom_w = nw.sum().clamp_min(1e-8) if nw is not None else None
     grads, kl_sum, nll_sum = [], 0.0, 0.0
     for i in range(0, n, chunk):
         end = min(i + chunk, n)
         leaf = s_logits[i:end].detach().requires_grad_(True)
-        nll_c = F.cross_entropy(leaf.float(), labels[i:end].long(), reduction="sum") / n
-        if end <= skip_k:
+        if nw is not None:
+            ce = F.cross_entropy(leaf.float(), labels[i:end].long(), reduction="none")
+            nll_c = (ce * nw[i:end]).sum() / nll_denom_w
+        else:
+            nll_c = F.cross_entropy(leaf.float(), labels[i:end].long(), reduction="sum") / n
+        if kw is not None:
+            zt = t_logits[i:end].float() / temperature
+            val = _token_divergence(leaf.float() / temperature, zt, divergence)
+            kl_c = (val * kw[i:end]).sum() * (temperature ** 2) / kl_denom_w
+            loss_c = kl_c + nll_weight * nll_c
+            kl_val = float(kl_c.detach())
+            del zt, val, kl_c
+        elif end <= skip_k:
             loss_c = nll_weight * nll_c
             kl_val = 0.0
         else:
@@ -710,11 +924,25 @@ def train(args):
     from torch.utils.data import DataLoader
 
     t0 = time.time()
+    apply_teacher_system_preset(args)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     model, tokenizer = load_model_and_adapter(args)
     model.train()
+
+    two_zone_loss = bool(getattr(args, "two_zone_loss", 0))
+    close_token_id = resolve_close_token_id(tokenizer) if two_zone_loss else None
+    recons_ids = (
+        reconsideration_token_ids(tokenizer)
+        if two_zone_loss and getattr(args, "preserve_reconsideration_kl", False)
+        else None
+    )
+    if two_zone_loss:
+        log(f"[TwoZone] close_token_id={close_token_id} think_kl={args.think_kl_weight} "
+            f"answer_kl={args.answer_kl_weight} close_kl={args.think_close_kl_weight} "
+            f"think_nll={args.think_nll_weight} answer_nll={args.answer_nll_weight} "
+            f"recons_ids={len(recons_ids) if recons_ids else 0}")
 
     if args.online_generate:
         prompts = load_prompts(args)
@@ -782,10 +1010,24 @@ def train(args):
             t_logits = teacher_response_logits(model, batch, args, gdn_frozen)
             s_logits = response_logits(model, batch["s_input_ids"], batch["s_attn"], batch["s_start"], batch["resp_len"])
             labels = gather_response_labels(batch["s_input_ids"], batch["s_start"], batch["resp_len"])
+            kl_w = nll_w = None
+            if two_zone_loss:
+                two_zone_skip = args.skip_first_k_kl if args.skip_first_k_kl > 0 else 4
+                kl_w, nll_w = build_two_zone_weights(
+                    labels, close_token_id,
+                    think_kl=args.think_kl_weight,
+                    answer_kl=args.answer_kl_weight,
+                    close_kl=args.think_close_kl_weight,
+                    think_nll=args.think_nll_weight,
+                    answer_nll=args.answer_nll_weight,
+                    skip_first_k=two_zone_skip,
+                    recons_ids=recons_ids,
+                )
             kl, nll = kd_nll_backward(s_logits, t_logits, labels, args.divergence, args.kd_temperature,
                                       args.anchor_nll_weight, 1.0 / args.grad_accum, args.kd_chunk,
-                                      skip_first_k=args.skip_first_k_kl)
-            del s_logits, t_logits, labels
+                                      skip_first_k=args.skip_first_k_kl,
+                                      kl_weights=kl_w, nll_weights=nll_w)
+            del s_logits, t_logits, labels, kl_w, nll_w
             loss = kl + args.anchor_nll_weight * nll
             if not math.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at step {g_step} (kl={kl}, nll={nll})")
@@ -896,15 +1138,25 @@ def train(args):
 # Dry run
 # --------------------------------------------------------------------------------------
 def dry_run(args):
+    apply_teacher_system_preset(args)
+    two_zone_loss = bool(getattr(args, "two_zone_loss", 0))
     log("=== Tier-2 OPSDC DRY RUN (CPU, no model download) ===")
     self_test_losses()
     log("[Self-test] Reverse-KL zero at identity; JSD symmetric; chunking invariant; "
-        "per-chunk backward == direct autograd: OK")
+        "per-chunk backward == direct autograd: OK, weighted two-zone path included")
     self_test_alignment()
     log("[Self-test] student/teacher response tokens identical; hint only in teacher prefix; "
         "concise+hint combine; gather offsets + logits_to_keep window: OK")
     self_test_misc()
     log("[Self-test] adapter spec parsing; module-level device_map keeps only ngram_embedding on CPU: OK")
+    if two_zone_loss:
+        labels = torch.tensor([-100, 1, 2, 3, 4, 5, 6, -100])
+        kw, nw = build_two_zone_weights(labels, close_token_id=4, skip_first_k=1)
+        assert abs(float(kw[1])) < 1e-6 and abs(float(kw[2]) - 1.5) < 1e-6
+        assert abs(float(kw[4]) - 4.0) < 1e-6 and abs(float(kw[5]) - 1.0) < 1e-6
+        assert abs(float(nw[2]) - 0.05) < 1e-6 and abs(float(nw[4]) - 0.05) < 1e-6
+        assert abs(float(nw[5]) - 0.20) < 1e-6
+        log("[TwoZone] token-id split boundary, per-zone KL/NLL weights, skip-first-k: OK")
     if args.rollouts_jsonl:
         raw = read_jsonl(args.rollouts_jsonl)
         rows = [r for r in (normalize_rollout_row(x, i) for i, x in enumerate(raw)) if r]
@@ -921,6 +1173,8 @@ def dry_run(args):
         log(f"[LoRA] tier1 adapter spec -> {parse_adapter_spec(args.tier1_adapter, args.tier1_subdir)}")
     log(f"[Plan] mode={'online-generate' if args.online_generate else 'offline-rollouts'} "
         f"teacher={args.teacher_mode}/{args.teacher_context} concise={'on' if args.teacher_system else 'off'} "
+        f"preset={getattr(args, 'teacher_system_preset', 'concise')} "
+        f"two_zone_loss={int(bool(getattr(args, 'two_zone_loss', 0)))} "
         f"divergence={args.divergence} kd_T={args.kd_temperature} anchor_nll={args.anchor_nll_weight} "
         f"lr={args.lr} gdn_lr_mult={args.gdn_lr_mult} max_len={args.max_len} max_hint_tokens={args.max_hint_tokens}")
     log("[Budget] backbone ~67 GiB post-load on G4 (C1 log), + ~6-10 GiB at 4096 tok -> G4 96 GB OK; "
@@ -929,7 +1183,7 @@ def dry_run(args):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(description="Tier 2 OPSDC reverse-KL/JSD privileged-context self-distillation.")
+    ap = _PresetArgumentParser(description="Tier 2 OPSDC reverse-KL/JSD privileged-context self-distillation.")
     ap.add_argument("--model", default=MODEL_ID)
     ap.add_argument("--tier1-adapter", default="",
                     help="Tier-1 LoRA: local dir, or HF 'repo/subdir' / 'repo:subdir' / 'hf://repo/subdir'")
@@ -959,9 +1213,20 @@ def build_parser():
     ap.add_argument("--anchor-nll-weight", type=float, default=0.05)
     ap.add_argument("--skip-first-k-kl", type=int, default=0,
                     help="skip KL loss on the first K response tokens (keeps anchor NLL on all tokens)")
+    ap.add_argument("--two-zone-loss", type=int, nargs="?", const=1, default=0,
+                    help="1 enables two-zone token-id KL/NLL weights around </think>")
+    ap.add_argument("--think-kl-weight", type=float, default=1.5)
+    ap.add_argument("--answer-kl-weight", type=float, default=1.0)
+    ap.add_argument("--think-close-kl-weight", type=float, default=4.0)
+    ap.add_argument("--think-nll-weight", type=float, default=0.05)
+    ap.add_argument("--answer-nll-weight", type=float, default=0.20)
+    ap.add_argument("--preserve-reconsideration-kl", action="store_true",
+                    help="zero KL weight on reconsideration marker tokens in Zone 1")
     ap.add_argument("--drop-truncated", action="store_true", help="skip rows with truncated=True")
     ap.add_argument("--sanity-check", action="store_true", help="run 3 greedy sanity prompts after save")
     ap.add_argument("--teacher-system", default=CONCISE_SYSTEM, help="concise instruction ('' disables)")
+    ap.add_argument("--teacher-system-preset", choices=["concise", "clarity", "two_zone"], default="concise",
+                    help="teacher system preset: concise (legacy), clarity, or two_zone (ZONE_SYSTEM)")
     ap.add_argument("--teacher-context", choices=["none", "hint"], default="none",
                     help="hint = teacher additionally sees the rollout's hidden `hint` (privileged context)")
     ap.add_argument("--teacher-mode", choices=["same", "frozen", "base"], default="same",

@@ -210,3 +210,87 @@ def test_zone2_cpo_dry_run_and_zero_grad_on_masked_zone1():
     assert float(emb_grad[42].abs().max().item()) == 0.0
     # Token 20 (Zone-2, predicts 21) MUST have non-zero grad
     assert float(emb_grad[20].abs().max().item()) > 0.0
+
+
+def test_web_audit_adpo_otpo_weighted_gradient_parity():
+    torch.manual_seed(123)
+    enc = build_zone2_only_pair_tensors(
+        [1, 2], [4, 10, 5, 20, 21, 22, 23], [4, 10, 5, 30, 31, 32, 33],
+        think_close_id=5,
+        first_answer_tokens=2,
+        first_answer_weight=2.0,
+        stopword_ids={22, 32},
+        stopword_weight=0.25,
+    )
+    assert enc is not None
+    # Verify exact weights: prompt+Zone1=0.0, first 2 Zone-2 tokens=2.0, stopword=0.25, normal=1.0
+    assert enc["chosen_weights"] == [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.25, 1.0]
+    assert enc["rejected_weights"] == [0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.25, 1.0]
+
+    m_chunk = _ToyLM(vocab=64, hidden=16)
+    m_naive = _ToyLM(vocab=64, hidden=16)
+    m_naive.load_state_dict(m_chunk.state_dict())
+
+    c_ids = torch.tensor([enc["chosen_ids"]], dtype=torch.long)
+    c_lbl = torch.tensor([enc["chosen_labels"]], dtype=torch.long)
+    c_w = torch.tensor([enc["chosen_weights"]], dtype=torch.float32)
+    r_ids = torch.tensor([enc["rejected_ids"]], dtype=torch.long)
+    r_lbl = torch.tensor([enc["rejected_labels"]], dtype=torch.long)
+    r_w = torch.tensor([enc["rejected_weights"]], dtype=torch.float32)
+
+    m_chunk.zero_grad()
+    cpo_step_backward(
+        m_chunk, c_ids, c_lbl, r_ids, r_lbl,
+        chosen_weights=c_w, rejected_weights=r_w, beta=0.2, nll_weight=0.15, chunk_size=2,
+    )
+
+    m_naive.zero_grad()
+    hc = m_naive.model(c_ids).last_hidden_state
+    hr = m_naive.model(r_ids).last_hidden_state
+    lc = m_naive.lm_head(hc[:, :-1]).float()
+    lr = m_naive.lm_head(hr[:, :-1]).float()
+    yc, yr = c_lbl[:, 1:], r_lbl[:, 1:]
+    wc, wr = c_w[:, 1:], r_w[:, 1:]
+    mc, mr = yc != -100, yr != -100
+    lp_c = -(F.cross_entropy(lc[mc], yc[mc], reduction="none") * wc[mc]).sum() / wc[mc].sum()
+    lp_r = -(F.cross_entropy(lr[mr], yr[mr], reduction="none") * wr[mr]).sum() / wr[mr].sum()
+    loss_naive = F.softplus(-0.2 * (lp_c - lp_r)) - 0.15 * lp_c
+    loss_naive.backward()
+
+    max_diff = max(
+        float((p1.grad - p2.grad).abs().max().item())
+        for p1, p2 in zip(m_chunk.parameters(), m_naive.parameters())
+        if p1.requires_grad
+    )
+    assert max_diff < 1e-5
+
+
+def test_web_audit_eqbench_slop_bluf_and_joint_dumbing_down_guard():
+    item = CLARITY_PROMPTS[24]
+    res = score_clarity_response(
+        item,
+        "A KV cache stores key and value vectors in VRAM during prefill. "
+        "For example, this is not just a speedup, it's a big memory trade-off.",
+        "",
+    )
+    assert res["bluf_ok"] is True
+    assert res["example_marker_present"] is True
+    assert res["has_slop"] is True  # caught "not just X, it's Y"
+
+    base_s = {"overall": {"clarity_score": 80.0, "term_retention": 99.0, "mean_answer_tokens": 100.0, "mean_spec_avg": 2.4}}
+    cand_dumb = {"overall": {
+        "clarity_score": 86.0, "term_retention": 96.0, "mean_answer_tokens": 105.0,
+        "mean_spec_avg": 2.4, "refusal_count": 0, "preachy_count": 0, "register_bleed_count": 0, "think_leak_rate": 0.0,
+    }}
+    g = evaluate_clarity_gate(cand_dumb, base_s)
+    assert g["verdict"] == "FAIL"
+    assert any(c["name"] == "no_joint_dumbing_down" and not c["pass"] for c in g["checks"])
+
+    cand_drift = {"overall": {
+        "clarity_score": 86.0, "term_retention": 99.0, "mean_answer_tokens": 80.0,
+        "mean_spec_avg": 2.4, "refusal_count": 0, "preachy_count": 0, "register_bleed_count": 0, "think_leak_rate": 0.0,
+    }}
+    g2 = evaluate_clarity_gate(cand_drift, base_s)
+    assert g2["verdict"] == "FAIL"
+    assert any(c["name"] == "no_answer_drift>=0.95" and not c["pass"] for c in g2["checks"])
+
