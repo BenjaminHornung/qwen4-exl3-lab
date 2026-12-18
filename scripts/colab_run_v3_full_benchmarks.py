@@ -105,7 +105,7 @@ BFCL_EXPANDED_CATEGORIES = (
     "memory_rec_sum",
 )
 HIDDEN_BUGS_MODULES = "A1.1,A1.3,A1.4,A2,A3,A4,A5,A6,A7"
-QWEN4_SPEC_CONFIG = '{"method":"qwen4_mtp","num_speculative_tokens":3}'
+QWEN4_SPEC_CONFIG = '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
 TOOL_CALL_PARSER_PREFERENCE = ("qwen3_coder", "qwen3_xml", "hermes")
 HELDOUT_GATE_FILES = {
     "v3": "gates/colab_v3_crystal_think_bf16_full.json",
@@ -1809,7 +1809,7 @@ def run_dry_run() -> int:
         "--seed 0",
         "--enable-auto-tool-choice",
         "--tool-call-parser qwen3_coder",
-        '--speculative-config {"method":"qwen4_mtp","num_speculative_tokens":3}',
+        '--speculative-config {"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}',
     ):
         assert flag in qtxt, flag
     qcmd_nospec = build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", picked, use_spec=False)

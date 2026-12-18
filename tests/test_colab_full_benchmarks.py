@@ -83,7 +83,7 @@ def test_build_qwen4_vllm_cmd_required_flags_and_spec_fallback():
     ):
         assert expected in text
     assert "--speculative-config" in cmd
-    assert '"method":"qwen4_mtp"' in text
+    assert '"method":"mtp"' in text
     assert '"num_speculative_tokens":3' in text
     no_spec = fb.build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", "qwen3_coder", use_spec=False)
     assert "--speculative-config" not in no_spec
