@@ -178,6 +178,16 @@ def run_bf16_clarity_gate_vllm(repo: str, model_dir: str, out_json: str) -> None
 def upload_folder_hf(local_dir: str, repo_id: str, subdir: str = "", private: bool = True) -> None:
     from huggingface_hub import HfApi  # type: ignore
 
+    # Sanitize PEFT-generated README.md so local /tmp/... base_model paths never fail HF YAML validation
+    readme_fp = os.path.join(local_dir, "README.md")
+    if os.path.isfile(readme_fp):
+        txt = open(readme_fp, encoding="utf-8", errors="replace").read()
+        txt = txt.replace("/tmp/merged_v2_bf16", "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
+        txt = txt.replace("/tmp/merged_v3_stageA_bf16", "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
+        txt = txt.replace("/tmp/merged_v3_bf16", "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
+        with open(readme_fp, "w", encoding="utf-8") as f:
+            f.write(txt)
+
     api = HfApi()
     api.create_repo(repo_id, repo_type="model", private=private, exist_ok=True)
     api.upload_folder(
@@ -301,25 +311,33 @@ def main() -> int:
         log("uploaded v3_datasets/v3_stageA_rollouts.jsonl")
 
     stage_a_dir = "/content/v3_stageA_twozone_opsdc"
-    log(f"Step 2b: Stage A Two-Zone OPSDC-lite ({stage_a_steps} steps) ...")
-    run(build_stage_a_cmd(REPO, merged_v2, rollouts_path, stage_a_dir, stage_a_steps))
+    if not os.path.isfile(os.path.join(stage_a_dir, "adapter_model.safetensors")):
+        log(f"Step 2b: Stage A Two-Zone OPSDC-lite ({stage_a_steps} steps) ...")
+        run(build_stage_a_cmd(REPO, merged_v2, rollouts_path, stage_a_dir, stage_a_steps))
+    else:
+        log(f"Step 2b: reusing completed Stage A adapter at {stage_a_dir}")
     upload_folder_hf(stage_a_dir, adapter_repo, "stageA_twozone_opsdc", private=True)
 
     # Step 3: Fold Stage A -> run Stage B Zone-2 ADPO/OTPO Clarity-CPO (~20 min)
     merged_stage_a = "/tmp/merged_v3_stageA_bf16"
-    log("Step 3a: Merging Stage A -> /tmp/merged_v3_stageA_bf16 ...")
-    merge_bf16_adapter(REPO, merged_v2, stage_a_dir, merged_stage_a)
+    if not os.path.isfile(os.path.join(merged_stage_a, "model.safetensors.index.json")):
+        log("Step 3a: Merging Stage A -> /tmp/merged_v3_stageA_bf16 ...")
+        merge_bf16_adapter(REPO, merged_v2, stage_a_dir, merged_stage_a)
     shutil.rmtree(merged_v2, ignore_errors=True)
 
     stage_b_dir = "/content/v3_stageB_clarity_cpo"
-    log(f"Step 3b: Stage B Zone-2 ADPO/OTPO Clarity-CPO ({stage_b_steps} steps) ...")
-    run(build_stage_b_cmd(REPO, merged_stage_a, cpo_pairs, stage_b_dir, stage_b_steps))
+    if not os.path.isfile(os.path.join(stage_b_dir, "adapter_model.safetensors")):
+        log(f"Step 3b: Stage B Zone-2 ADPO/OTPO Clarity-CPO ({stage_b_steps} steps) ...")
+        run(build_stage_b_cmd(REPO, merged_stage_a, cpo_pairs, stage_b_dir, stage_b_steps))
+    else:
+        log(f"Step 3b: reusing completed Stage B adapter at {stage_b_dir}")
     upload_folder_hf(stage_b_dir, adapter_repo, "stageB_clarity_cpo", private=True)
 
     # Step 4: Final Lossless BF16 Merge (MTP preserved) + Dual BF16 Gates
     merged_v3 = "/tmp/merged_v3_bf16"
-    log("Step 4a: Merging Stage B -> /tmp/merged_v3_bf16 ...")
-    merge_bf16_adapter(REPO, merged_stage_a, stage_b_dir, merged_v3)
+    if not os.path.isfile(os.path.join(merged_v3, "model.safetensors.index.json")):
+        log("Step 4a: Merging Stage B -> /tmp/merged_v3_bf16 ...")
+        merge_bf16_adapter(REPO, merged_stage_a, stage_b_dir, merged_v3)
     shutil.rmtree(merged_stage_a, ignore_errors=True)
 
     if not skip_gates:
