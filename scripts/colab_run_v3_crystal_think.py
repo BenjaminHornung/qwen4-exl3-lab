@@ -401,6 +401,11 @@ def main() -> int:
                 check=False,
             )
 
+    # Free temporary benchmark caches (/tmp/merged_v2_bf16, Mistral-Nemo judge cache) before EXL3 quantization
+    shutil.rmtree("/tmp/merged_v2_bf16", ignore_errors=True)
+    shutil.rmtree("/tmp/merged_v3_stageA_bf16", ignore_errors=True)
+    run("rm -rf /root/.cache/huggingface/hub/models--mistralai--Mistral-Nemo-Instruct-2407 /tmp/exl3_v3_* 2>/dev/null || true", check=False)
+
     # Step 5: Quantize & publish EXL3-v5 PUBLIC repos
     for rec_file, suffix in recipes:
         out_q = f"/tmp/exl3_v3_{suffix.replace('.', 'p')}"

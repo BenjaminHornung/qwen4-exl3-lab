@@ -51,10 +51,17 @@ def sync_repo(repo_dir: str = REPO, repo_url: str = REPO_URL) -> None:
     if not os.path.isdir(repo_dir):
         run(f"git clone --depth 1 {shlex.quote(repo_url)} {shlex.quote(repo_dir)}")
     else:
-        run(
-            f"git -C {shlex.quote(repo_dir)} fetch --depth 1 origin main && "
-            f"git -C {shlex.quote(repo_dir)} reset --hard origin/main"
-        )
+        for attempt in range(1, 4):
+            try:
+                run(
+                    f"git -C {shlex.quote(repo_dir)} fetch --depth 1 origin main && "
+                    f"git -C {shlex.quote(repo_dir)} reset --hard origin/main"
+                )
+                break
+            except subprocess.CalledProcessError:
+                log(f"git fetch attempt {attempt}/3 failed; retrying..." if attempt < 3 else "git fetch failed; keeping existing local repo checkout")
+                if attempt < 3:
+                    time.sleep(5 * attempt)
     run(f"git -C {shlex.quote(repo_dir)} log --oneline -1")
 
 
