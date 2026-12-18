@@ -167,7 +167,7 @@ def run_bf16_clarity_gate_vllm(repo: str, model_dir: str, out_json: str) -> None
         url = f"http://127.0.0.1:{gate.VLLM_PORT}"
         run(
             f"{shlex.quote(sys.executable)} -u {shlex.quote(os.path.join(repo, 'eval', 'eval_clarity_gate.py'))} "
-            f"--url {url} --model base --label v3_crystal_think_bf16 "
+            f"--url {url} --model base --label v3_crystal_think_bf16 --workers 16 "
             f"--thinking-budget 0 --max-tokens 1536 --system-preset none --out {shlex.quote(out_json)}",
             check=False,
         )
@@ -286,76 +286,80 @@ def main() -> int:
     opsdc_prompts = fixed_prompts
     log(f"downloaded P1 datasets: opsdc={opsdc_prompts}, cpo={cpo_pairs}")
 
-    # Step 1: Build lossless BF16 v2 base (v1 + c3v2_c2_gdn0x_r64, MTP preserved)
-    merged_v2 = "/tmp/merged_v2_bf16"
-    if not os.path.isfile(os.path.join(merged_v2, "model.safetensors.index.json")):
-        log("Step 1: Merging v1 + C3v2 -> /tmp/merged_v2_bf16 ...")
-        run(
-            f"{shlex.quote(sys.executable)} -u {shlex.quote(os.path.join(REPO, 'scripts', 'colab_run_c5_merge_mtp.py'))}",
-            env_extra={
-                "C5_ADAPTER_REPO": "hdbenni/swift-qwen4-tier2-opsdc-private",
-                "C5_ADAPTER_SUBDIR": "c3v2_c2_gdn0x_r64",
-                "C5_MERGED_DIR": merged_v2,
-                "C5_RUN_MTP_CHECK": "0",
-            },
-        )
-
-    # Helper: download an already-completed adapter from HF so fresh VMs resume instantly!
-    def _try_fetch_hf_adapter(repo_id: str, subdir: str, local_dir: str) -> bool:
-        if os.path.isfile(os.path.join(local_dir, "adapter_model.safetensors")):
-            return True
-        try:
-            from huggingface_hub import snapshot_download  # type: ignore
-
-            snap = snapshot_download(repo_id=repo_id, allow_patterns=[f"{subdir}/*"], token=hf_token)
-            src = os.path.join(snap, subdir)
-            if os.path.isfile(os.path.join(src, "adapter_model.safetensors")):
-                os.makedirs(local_dir, exist_ok=True)
-                shutil.copytree(src, local_dir, dirs_exist_ok=True)
-                log(f"resumed completed adapter from HF: {repo_id}/{subdir} -> {local_dir}")
-                return True
-        except Exception as e:
-            log(f"no existing HF adapter at {repo_id}/{subdir} ({type(e).__name__})")
-        return False
-
-    # Step 2: Stage A — check HF first so restarts skip rollouts & Stage A completely!
-    stage_a_dir = "/content/v3_stageA_twozone_opsdc"
-    if not _try_fetch_hf_adapter(adapter_repo, "stageA_twozone_opsdc", stage_a_dir):
-        rollouts_path = "/tmp/v3_stageA_rollouts.jsonl"
-        if not os.path.isfile(rollouts_path):
-            log(f"Step 2a: Generating on-policy v2 rollouts via vLLM ({stage_a_prompts} prompts x2) ...")
-            generate_onpolicy_rollouts_vllm(REPO, merged_v2, opsdc_prompts, rollouts_path, limit=stage_a_prompts)
-            api = HfApi(token=hf_token)
-            api.upload_file(path_or_fileobj=rollouts_path, path_in_repo="v3_datasets/v3_stageA_rollouts.jsonl",
-                            repo_id=ASSETS_REPO, repo_type="dataset")
-            log("uploaded v3_datasets/v3_stageA_rollouts.jsonl")
-        log(f"Step 2b: Stage A Two-Zone OPSDC-lite ({stage_a_steps} steps) ...")
-        run(build_stage_a_cmd(REPO, merged_v2, rollouts_path, stage_a_dir, stage_a_steps))
-        upload_folder_hf(stage_a_dir, adapter_repo, "stageA_twozone_opsdc", private=True)
-    else:
-        log(f"Step 2: SKIPPED (Stage A adapter already complete on HF & restored to {stage_a_dir})")
-
-    # Step 3: Fold Stage A -> run Stage B Zone-2 ADPO/OTPO Clarity-CPO (~35-45 min)
-    merged_stage_a = "/tmp/merged_v3_stageA_bf16"
-    if not os.path.isfile(os.path.join(merged_stage_a, "model.safetensors.index.json")):
-        log("Step 3a: Merging Stage A -> /tmp/merged_v3_stageA_bf16 ...")
-        merge_bf16_adapter(REPO, merged_v2, stage_a_dir, merged_stage_a)
-    shutil.rmtree(merged_v2, ignore_errors=True)
-
-    stage_b_dir = "/content/v3_stageB_clarity_cpo"
-    if not _try_fetch_hf_adapter(adapter_repo, "stageB_clarity_cpo", stage_b_dir):
-        log(f"Step 3b: Stage B Zone-2 ADPO/OTPO Clarity-CPO ({stage_b_steps} steps) ...")
-        run(build_stage_b_cmd(REPO, merged_stage_a, cpo_pairs, stage_b_dir, stage_b_steps))
-        upload_folder_hf(stage_b_dir, adapter_repo, "stageB_clarity_cpo", private=True)
-    else:
-        log(f"Step 3b: SKIPPED (Stage B adapter already complete on HF & restored to {stage_b_dir})")
-
-    # Step 4: Final Lossless BF16 Merge (MTP preserved) + Dual BF16 Gates
+    # Fast-resume: if final merged_v3_bf16 is already on disk, skip Steps 1..4a completely!
     merged_v3 = "/tmp/merged_v3_bf16"
-    if not os.path.isfile(os.path.join(merged_v3, "model.safetensors.index.json")):
-        log("Step 4a: Merging Stage B -> /tmp/merged_v3_bf16 ...")
-        merge_bf16_adapter(REPO, merged_stage_a, stage_b_dir, merged_v3)
-    shutil.rmtree(merged_stage_a, ignore_errors=True)
+    if os.path.isfile(os.path.join(merged_v3, "model.safetensors.index.json")):
+        log(f"Steps 1-4a: SKIPPED (final merged BF16 checkpoint already present at {merged_v3})")
+    else:
+        # Step 1: Build lossless BF16 v2 base (v1 + c3v2_c2_gdn0x_r64, MTP preserved)
+        merged_v2 = "/tmp/merged_v2_bf16"
+        if not os.path.isfile(os.path.join(merged_v2, "model.safetensors.index.json")):
+            log("Step 1: Merging v1 + C3v2 -> /tmp/merged_v2_bf16 ...")
+            run(
+                f"{shlex.quote(sys.executable)} -u {shlex.quote(os.path.join(REPO, 'scripts', 'colab_run_c5_merge_mtp.py'))}",
+                env_extra={
+                    "C5_ADAPTER_REPO": "hdbenni/swift-qwen4-tier2-opsdc-private",
+                    "C5_ADAPTER_SUBDIR": "c3v2_c2_gdn0x_r64",
+                    "C5_MERGED_DIR": merged_v2,
+                    "C5_RUN_MTP_CHECK": "0",
+                },
+            )
+
+        # Helper: download an already-completed adapter from HF so fresh VMs resume instantly!
+        def _try_fetch_hf_adapter(repo_id: str, subdir: str, local_dir: str) -> bool:
+            if os.path.isfile(os.path.join(local_dir, "adapter_model.safetensors")):
+                return True
+            try:
+                from huggingface_hub import snapshot_download  # type: ignore
+
+                snap = snapshot_download(repo_id=repo_id, allow_patterns=[f"{subdir}/*"], token=hf_token)
+                src = os.path.join(snap, subdir)
+                if os.path.isfile(os.path.join(src, "adapter_model.safetensors")):
+                    os.makedirs(local_dir, exist_ok=True)
+                    shutil.copytree(src, local_dir, dirs_exist_ok=True)
+                    log(f"resumed completed adapter from HF: {repo_id}/{subdir} -> {local_dir}")
+                    return True
+            except Exception as e:
+                log(f"no existing HF adapter at {repo_id}/{subdir} ({type(e).__name__})")
+            return False
+
+        # Step 2: Stage A — check HF first so restarts skip rollouts & Stage A completely!
+        stage_a_dir = "/content/v3_stageA_twozone_opsdc"
+        if not _try_fetch_hf_adapter(adapter_repo, "stageA_twozone_opsdc", stage_a_dir):
+            rollouts_path = "/tmp/v3_stageA_rollouts.jsonl"
+            if not os.path.isfile(rollouts_path):
+                log(f"Step 2a: Generating on-policy v2 rollouts via vLLM ({stage_a_prompts} prompts x2) ...")
+                generate_onpolicy_rollouts_vllm(REPO, merged_v2, opsdc_prompts, rollouts_path, limit=stage_a_prompts)
+                api = HfApi(token=hf_token)
+                api.upload_file(path_or_fileobj=rollouts_path, path_in_repo="v3_datasets/v3_stageA_rollouts.jsonl",
+                                repo_id=ASSETS_REPO, repo_type="dataset")
+                log("uploaded v3_datasets/v3_stageA_rollouts.jsonl")
+            log(f"Step 2b: Stage A Two-Zone OPSDC-lite ({stage_a_steps} steps) ...")
+            run(build_stage_a_cmd(REPO, merged_v2, rollouts_path, stage_a_dir, stage_a_steps))
+            upload_folder_hf(stage_a_dir, adapter_repo, "stageA_twozone_opsdc", private=True)
+        else:
+            log(f"Step 2: SKIPPED (Stage A adapter already complete on HF & restored to {stage_a_dir})")
+
+        # Step 3: Fold Stage A -> run Stage B Zone-2 ADPO/OTPO Clarity-CPO (~35-45 min)
+        merged_stage_a = "/tmp/merged_v3_stageA_bf16"
+        if not os.path.isfile(os.path.join(merged_stage_a, "model.safetensors.index.json")):
+            log("Step 3a: Merging Stage A -> /tmp/merged_v3_stageA_bf16 ...")
+            merge_bf16_adapter(REPO, merged_v2, stage_a_dir, merged_stage_a)
+        shutil.rmtree(merged_v2, ignore_errors=True)
+
+        stage_b_dir = "/content/v3_stageB_clarity_cpo"
+        if not _try_fetch_hf_adapter(adapter_repo, "stageB_clarity_cpo", stage_b_dir):
+            log(f"Step 3b: Stage B Zone-2 ADPO/OTPO Clarity-CPO ({stage_b_steps} steps) ...")
+            run(build_stage_b_cmd(REPO, merged_stage_a, cpo_pairs, stage_b_dir, stage_b_steps))
+            upload_folder_hf(stage_b_dir, adapter_repo, "stageB_clarity_cpo", private=True)
+        else:
+            log(f"Step 3b: SKIPPED (Stage B adapter already complete on HF & restored to {stage_b_dir})")
+
+        # Step 4a: Final Lossless BF16 Merge (MTP preserved)
+        if not os.path.isfile(os.path.join(merged_v3, "model.safetensors.index.json")):
+            log("Step 4a: Merging Stage B -> /tmp/merged_v3_bf16 ...")
+            merge_bf16_adapter(REPO, merged_stage_a, stage_b_dir, merged_v3)
+        shutil.rmtree(merged_stage_a, ignore_errors=True)
 
     if not skip_gates:
         log("Step 4b: Running BF16 vLLM n=1413 Held-Out Gate on merged_v3_bf16 ...")
@@ -384,6 +388,18 @@ def main() -> int:
             api.upload_file(path_or_fileobj=clar_fp, path_in_repo="gates/colab_v3_clarity_bf16.json",
                             repo_id=ASSETS_REPO, repo_type="dataset")
             log("uploaded gates/colab_v3_clarity_bf16.json")
+
+        if os.environ.get("V3_RUN_FULL_BENCHMARKS", "0") == "1":
+            log("Step 4d: Running 11-Benchmark Colab G4 BF16 Mega-Suite + Mistral-Nemo Clarity Judge ...")
+            run(
+                f"{shlex.quote(sys.executable)} -u {shlex.quote(os.path.join(REPO, 'scripts', 'colab_run_v3_full_benchmarks.py'))}",
+                env_extra={
+                    "BENCH_TARGETS": os.environ.get("BENCH_TARGETS", "v3"),
+                    "BENCH_WORKERS": os.environ.get("BENCH_WORKERS", "24"),
+                    "BENCH_RUN_JUDGE": os.environ.get("BENCH_RUN_JUDGE", "1"),
+                },
+                check=False,
+            )
 
     # Step 5: Quantize & publish EXL3-v5 PUBLIC repos
     for rec_file, suffix in recipes:

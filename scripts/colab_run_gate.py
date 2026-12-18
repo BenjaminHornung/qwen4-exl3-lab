@@ -179,6 +179,9 @@ def setup_vllm(spec):
 
 
 def download_base(tok):
+    if os.path.isdir(BASE_MODEL):
+        log(f"base model already local: {BASE_MODEL}")
+        return BASE_MODEL
     from huggingface_hub import snapshot_download
     t0 = time.time()
     path = snapshot_download(BASE_MODEL, token=tok, max_workers=16)
