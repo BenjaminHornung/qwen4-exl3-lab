@@ -7,26 +7,32 @@ Runs FULL official splits (no toy subsets) for publishable HuggingFace Model Car
   - ifeval          : google/IFEval (541/541, all 25 official instruction verifiers, strict & loose)
   - aime            : AIME 2024 (30) + AIME 2025 (30) = 60/60 competition math
   - mbpp_plus       : evalplus/mbppplus (378/378, base + plus tests)
+  - mmlu_pro        : TIGER-Lab/MMLU-Pro test (1,400 stratified default; 12,032 full)
+  - mmmlu_de        : openai/MMMLU German DE_DE test (500 stratified default; full split)
 
-Supports --resume (incremental partial JSONL), --thinking-budget, --reasoning-effort,
---compare (paired two-sided exact McNemar), --markdown-table, --list-benchmarks, --self-test.
+Supports --workers (parallel HTTP workers, default 1 = exact sequential), --resume
+(incremental partial JSONL), --thinking-budget, --reasoning-effort, --compare
+(paired two-sided exact McNemar), --markdown-table, --list-benchmarks, --self-test.
 """
 from __future__ import annotations
 
 import argparse
 import ast
 import collections
+import concurrent.futures
 import json
 import math
 import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 # ---------------------------------------------------------------------------
 # Dataset fetching (datasets lib first, HF datasets-server REST fallback)
@@ -68,6 +74,38 @@ def load_hf_rows(dataset: str, config: str | None, split: str, max_rows: int = 2
         from datasets import load_dataset  # type: ignore
         ds = load_dataset(dataset, config, split=split) if config else load_dataset(dataset, split=split)
         out = [dict(r) for r in ds][:max_rows]
+    except Exception:
+        out = _fetch_hf_rest(dataset, config or "default", split, max_rows=max_rows)
+    if out:
+        try:
+            json.dump(out, open(cache_fp, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+    return out
+
+
+def _load_cached_dataset(
+    dataset: str,
+    config: str | None,
+    split: str,
+    cache_name: str,
+    max_rows: int = 200000,
+) -> list[dict[str, Any]]:
+    """Load an official HF split via `datasets` when installed, else REST; cache locally."""
+    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "nefon_bench")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_fp = os.path.join(cache_dir, cache_name)
+    if os.path.exists(cache_fp):
+        try:
+            cached = json.load(open(cache_fp, encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                return cached
+        except Exception:
+            pass
+    try:
+        from datasets import load_dataset  # type: ignore
+        ds = load_dataset(dataset, config, split=split) if config else load_dataset(dataset, split=split)
+        out = [dict(r) for r in ds]
     except Exception:
         out = _fetch_hf_rest(dataset, config or "default", split, max_rows=max_rows)
     if out:
@@ -234,6 +272,68 @@ def grade_aime(content: str, expected_int: int) -> bool:
         return int(m.group(0)) == int(expected_int)
     except ValueError:
         return False
+
+
+# ---------------------------------------------------------------------------
+# Multiple-choice grading (MMLU-Pro / MMMLU-DE), deterministic & strict
+# ---------------------------------------------------------------------------
+def extract_mc_letter(content: str, valid_letters: str = "ABCDEFGHIJ") -> str:
+    """Extract one choice letter deterministically; returns '' rather than guessing."""
+    text = content or ""
+    valid = "".join(
+        dict.fromkeys(ch for ch in (valid_letters or "ABCDEFGHIJ").upper() if "A" <= ch <= "Z")
+    ) or "ABCDEFGHIJ"
+    cls = f"[{re.escape(valid)}]"
+    md = r"(?:\*\*|__|`)?"
+
+    # 1. Explicit LaTeX boxed answer (last occurrence wins).
+    boxed = re.findall(r"\\boxed\{\s*[\(\[]?(" + cls + r")[\)\]]?\s*\}", text)
+    if boxed:
+        return boxed[-1]
+
+    # 2. Explicit "Answer:" / "Antwort:" markers; letter must be standalone.
+    ans = re.findall(
+        r"(?<![A-Za-z])Answer\s*:\s*" + md + r"\s*[\(\[]?(" + cls + r")(?![A-Za-z0-9])",
+        text,
+    )
+    if ans:
+        return ans[-1]
+    antwort = re.findall(
+        r"(?<![A-Za-z])Antwort\s*:\s*" + md + r"\s*[\(\[]?(" + cls + r")(?![A-Za-z0-9])",
+        text,
+    )
+    if antwort:
+        return antwort[-1]
+
+    stripped = text.strip()
+    if not stripped:
+        return ""
+
+    # 3. Final standalone bold letter at the very end, e.g. "**B**" or "__B__".
+    bold = re.search(
+        r"(?:\*\*|__)\s*(" + cls + r")\s*(?:\*\*|__)\s*[.!]?\s*$",
+        stripped,
+    )
+    if bold:
+        return bold.group(1)
+
+    # 4. Final non-empty line consisting solely of one letter (optional parens/bold/period).
+    last_line = next((ln.strip() for ln in reversed(stripped.splitlines()) if ln.strip()), "")
+    plain = re.fullmatch(
+        r"(?:\*\*|__)?\s*[\(\[]?(" + cls + r")[\)\]]?\s*(?:\*\*|__)?\.?",
+        last_line,
+    )
+    if plain:
+        return plain.group(1)
+    return ""
+
+
+def grade_mc(content: str, expected_letter: str, valid_letters: str = "ABCDEFGHIJ") -> bool:
+    cand = extract_mc_letter(content, valid_letters)
+    if not cand:
+        return False
+    exp = str(expected_letter or "").strip().upper()
+    return bool(exp) and cand == exp
 
 
 # ---------------------------------------------------------------------------
@@ -575,12 +675,179 @@ def build_aime(limit: int = 0) -> list[dict[str, Any]]:
     return items[:limit] if limit > 0 else items
 
 
+def _choice_letter_from_value(value: Any, valid_letters: str = "ABCDEFGHIJ") -> str:
+    valid = (valid_letters or "ABCDEFGHIJ").upper()
+    if isinstance(value, bool) or value is None:
+        return ""
+    if isinstance(value, int):
+        return valid[value] if 0 <= value < len(valid) else ""
+    s = str(value).strip()
+    if not s:
+        return ""
+    if s.isdigit():
+        idx = int(s)
+        return valid[idx] if 0 <= idx < len(valid) else ""
+    m = re.fullmatch(r"[\(\[]?([A-Za-z])[\)\].:]?", s)
+    if m:
+        ch = m.group(1).upper()
+        return ch if ch in valid else ""
+    return ""
+
+
+def build_mmlu_pro(limit: int = 0, per_cat: int = 100) -> list[dict[str, Any]]:
+    rows = _load_cached_dataset("TIGER-Lab/MMLU-Pro", None, "test", "mmlu_pro_test.json")
+    parsed: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        question = str(r.get("question") or "").strip()
+        options = r.get("options") or []
+        if isinstance(options, str):
+            try:
+                options = json.loads(options)
+            except Exception:
+                options = []
+        if not isinstance(options, (list, tuple)):
+            options = []
+        options = [str(o).strip() for o in options][:10]
+        if not question or not options:
+            continue
+        expected = _choice_letter_from_value(r.get("answer"), "ABCDEFGHIJ")
+        if not expected:
+            expected = _choice_letter_from_value(r.get("answer_index"), "ABCDEFGHIJ")
+        if not expected:
+            continue
+        category = str(r.get("category") or r.get("subject") or "unknown").strip() or "unknown"
+        qid = r.get("question_id", r.get("id", idx))
+        parsed.append({
+            "idx": idx, "question": question, "options": options,
+            "expected": expected, "category": category, "qid": qid,
+        })
+    if limit <= 0 and per_cat > 0:
+        by_cat: dict[str, list[int]] = collections.defaultdict(list)
+        for pos, row in enumerate(parsed):
+            by_cat[row["category"]].append(pos)
+        rng = random.Random(2026)
+        chosen_pos: list[int] = []
+        for cat in sorted(by_cat):
+            positions = by_cat[cat]
+            k = min(per_cat, len(positions))
+            picked = rng.sample(positions, k) if k < len(positions) else list(positions)
+            chosen_pos.extend(picked)
+        chosen_pos.sort()
+        parsed = [parsed[i] for i in chosen_pos]
+    letters = "ABCDEFGHIJ"
+    items: list[dict[str, Any]] = []
+    for row in parsed:
+        opt_block = "\n".join(f"{letters[i]}) {opt}" for i, opt in enumerate(row["options"]))
+        items.append({
+            "bench": "mmlu_pro",
+            "sub": row["category"],
+            "id": f"mmlu_pro_{row['qid']}",
+            "prompt": (
+                "Answer the following multiple-choice question. Choose the single correct option.\n\n"
+                f"Question: {row['question']}\n\n{opt_block}\n\n"
+                'End your final answer with "Answer: X" where X is the single letter A-J.'
+            ),
+            "expected": row["expected"],
+            "category": row["category"],
+        })
+    return items[:limit] if limit > 0 else items
+
+
+def build_mmmlu_de(limit: int = 0, size: int = 500) -> list[dict[str, Any]]:
+    rows = _load_cached_dataset("openai/MMMLU", "DE_DE", "test", "mmmlu_de_test.json")
+    parsed: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows):
+        question = str(r.get("Question") or r.get("question") or "").strip()
+        opts_value = r.get("options")
+        raw_opts: list[Any] = list(opts_value) if isinstance(opts_value, list) else []
+        options: list[str] = []
+        for opt_i, key in enumerate(("A", "B", "C", "D")):
+            val = r.get(key)
+            if val is None and len(raw_opts) > opt_i:
+                val = raw_opts[opt_i]
+            options.append(str(val if val is not None else "").strip())
+        if not question or not all(options):
+            continue
+        ans_raw = r.get("Answer")
+        if ans_raw in (None, ""):
+            ans_raw = r.get("answer")
+        expected = _choice_letter_from_value(ans_raw, "ABCD")
+        if not expected:
+            continue
+        subject = str(r.get("Subject") or r.get("subject") or "unknown").strip() or "unknown"
+        rid = r.get("Unnamed: 0", r.get("id", idx))
+        parsed.append({
+            "idx": idx, "question": question, "options": options,
+            "expected": expected, "subject": subject, "rid": rid,
+        })
+    if limit <= 0 and size > 0 and size < len(parsed):
+        groups: dict[str, list[int]] = collections.defaultdict(list)
+        for pos, row in enumerate(parsed):
+            groups[row["subject"]].append(pos)
+        subjects = sorted(groups)
+        quotas: dict[str, int] = {s: 0 for s in subjects}
+        if size >= len(subjects):
+            for s in subjects:
+                quotas[s] = 1
+            remaining = size - len(subjects)
+            capacities = {s: max(0, len(groups[s]) - 1) for s in subjects}
+        else:
+            remaining = size
+            capacities = {s: len(groups[s]) for s in subjects}
+        cap_total = sum(capacities.values())
+        if remaining > 0 and cap_total > 0:
+            exact = {s: remaining * capacities[s] / cap_total for s in subjects}
+            for s in subjects:
+                quotas[s] += int(exact[s])
+            leftover = size - sum(quotas.values())
+            order = sorted(subjects, key=lambda s: (-(exact[s] - int(exact[s])), s))
+            pos = 0
+            guard = 0
+            while leftover > 0 and guard < len(order) * (size + 1):
+                s = order[pos % len(order)]
+                pos += 1
+                guard += 1
+                if quotas[s] < len(groups[s]):
+                    quotas[s] += 1
+                    leftover -= 1
+        rng = random.Random(2026)
+        chosen_pos: list[int] = []
+        for s in subjects:
+            positions = groups[s]
+            k = min(quotas[s], len(positions))
+            if k <= 0:
+                continue
+            picked = rng.sample(positions, k) if k < len(positions) else list(positions)
+            chosen_pos.extend(picked)
+        chosen_pos.sort()
+        parsed = [parsed[i] for i in chosen_pos]
+    letters = "ABCD"
+    items: list[dict[str, Any]] = []
+    for row in parsed:
+        opt_block = "\n".join(f"{letters[i]}) {row['options'][i]}" for i in range(4))
+        items.append({
+            "bench": "mmmlu_de",
+            "sub": row["subject"],
+            "id": f"mmmlu_de_{row['rid']}",
+            "prompt": (
+                "Beantworte die folgende Multiple-Choice-Frage. Wähle die richtige Option.\n\n"
+                f"Frage: {row['question']}\n\n{opt_block}\n\n"
+                'Beende deine endgültige Antwort mit "Antwort: X" (einzelner Buchstabe A-D).'
+            ),
+            "expected": row["expected"],
+            "subject": row["subject"],
+        })
+    return items[:limit] if limit > 0 else items
+
+
 BENCH_BUILDERS = {
     "humaneval": ("Full HumanEval (164/164, openai/openai_humaneval)", build_humaneval),
     "humaneval_plus": ("Full HumanEval+ (164/164, evalplus/humanevalplus)", build_humaneval_plus),
     "ifeval": ("Full Google IFEval (541/541, 25 deterministic verifiers)", build_ifeval),
     "aime": ("Full AIME 2024 + 2025 (60/60 competition math)", build_aime),
     "mbpp_plus": ("Full MBPP+ (378/378, evalplus/mbppplus)", build_mbpp_plus),
+    "mmlu_pro": ("MMLU-Pro test (TIGER-Lab/MMLU-Pro; 100/category=1,400 default, 0=all 12,032)", build_mmlu_pro),
+    "mmmlu_de": ("MMMLU German DE_DE test (openai/MMMLU; 500 stratified default, 0=full split)", build_mmmlu_de),
 }
 
 
@@ -707,17 +974,80 @@ def render_markdown_table(runs: list[dict[str, Any]]) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Per-item evaluation + thread-safe parallel execution helper
+# ---------------------------------------------------------------------------
+def evaluate_single_item(args: Any, idx: int, it: dict[str, Any]) -> dict[str, Any]:
+    try:
+        r = call_endpoint(
+            args.url, args.model, it["prompt"], args.max_tokens, args.temperature,
+            args.seed + idx, args.thinking_budget, args.reasoning_effort, args.timeout,
+        )
+        err = ""
+    except Exception as e:
+        r = {"content": "", "reasoning": "", "finish_reason": "error", "out_tokens": 0,
+             "reasoning_tokens": 0, "decode_tps": 0.0, "spec_avg": 0.0, "wall_sec": 0.0, "cap_hit": False}
+        err = f"{type(e).__name__}: {e}"
+
+    rec: dict[str, Any] = {
+        "bench": it["bench"], "id": it["id"], "sub": it.get("sub", ""),
+        "pass": False, "error": err, **r,
+    }
+    if not err:
+        b = it["bench"]
+        if b == "humaneval":
+            ok, gerr = grade_humaneval(it, r["content"])
+            rec["pass"], rec["grade_err"] = ok, gerr
+        elif b in ("humaneval_plus", "mbpp_plus"):
+            bok, pok, gerr = grade_evalplus(it, r["content"])
+            rec["base_pass"], rec["pass"], rec["grade_err"] = bok, pok, gerr
+        elif b == "ifeval":
+            g = grade_ifeval_item(it, r["content"])
+            rec.update(g)
+            rec["pass"] = g["prompt_strict"]
+        elif b == "aime":
+            rec["pass"] = grade_aime(r["content"], it["expected"])
+        elif b == "mmlu_pro":
+            rec["pass"] = grade_mc(r["content"], it["expected"], valid_letters="ABCDEFGHIJ")
+        elif b == "mmmlu_de":
+            rec["pass"] = grade_mc(r["content"], it["expected"], valid_letters="ABCD")
+    return rec
+
+
+def _run_parallel_pending(
+    pending: list[tuple[int, dict[str, Any]]],
+    worker: Callable[[int, dict[str, Any]], dict[str, Any]],
+    handle: Callable[[int, dict[str, Any], dict[str, Any]], None],
+    workers: int,
+) -> dict[int, dict[str, Any]]:
+    """Run pending items in threads; `handle` (partial write + progress) runs under one Lock."""
+    results: dict[int, dict[str, Any]] = {}
+    lock = threading.Lock()
+
+    def _task(idx: int, it: dict[str, Any]) -> None:
+        rec = worker(idx, it)
+        with lock:
+            results[idx] = rec
+            handle(idx, it, rec)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_task, idx, it) for idx, it in pending]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Self-test (CPU-only)
 # ---------------------------------------------------------------------------
 def run_self_test() -> int:
     ok_n, fail_n = 0, 0
-    def chk(name: str, cond: bool) -> None:
+    def chk(name: str, cond: bool, detail: str = "") -> None:
         nonlocal ok_n, fail_n
         if cond:
             ok_n += 1
         else:
             fail_n += 1
-            print(f"  [FAIL] {name}")
+            print(f"  [FAIL] {name}" + (f": {detail}" if detail else ""))
 
     # 1. HumanEval sandbox
     he_item = {"raw_prompt": "def add(a: int, b: int) -> int:\n", "entry_point": "add",
@@ -770,15 +1100,75 @@ def run_self_test() -> int:
         chk(f"ifeval_pos_{iid}", verify_ifeval_instruction(iid, kw, pos))
         chk(f"ifeval_neg_{iid}", not verify_ifeval_instruction(iid, kw, neg))
 
-    # 5. Markdown table render
+    # 5. Multiple-choice grader (grade_mc): explicit formats, German, strict distractors
+    chk("mc_answer_pass", grade_mc("Reasoning...\nAnswer: B", "B"))
+    chk("mc_answer_wrong", not grade_mc("Reasoning...\nAnswer: B", "C"))
+    chk("mc_answer_paren", grade_mc("Answer: (C)", "C"))
+    chk("mc_answer_bracket", grade_mc("Answer: [D]", "D"))
+    chk("mc_answer_bold_marker", grade_mc("Answer: **C**", "C"))
+    chk("mc_answer_last_wins", grade_mc("Answer: (A) maybe; final Answer: D", "D"))
+    chk("mc_boxed", grade_mc(r"Thus the answer is \boxed{E}.", "E"))
+    chk("mc_boxed_paren", grade_mc(r"Thus \boxed{(C)}.", "C"))
+    chk("mc_boxed_wrong", not grade_mc(r"Thus \boxed{A}.", "B"))
+    chk("mc_antwort_de", grade_mc("Erklärung...\nAntwort: C", "C", "ABCD"))
+    chk("mc_antwort_wrong", not grade_mc("Erklärung...\nAntwort: C", "D", "ABCD"))
+    chk("mc_bold_final", grade_mc("Therefore the conclusion is **D**.", "D"))
+    chk("mc_line_final", grade_mc("Long reasoning.\n\nB", "B"))
+    chk("mc_line_with_text_not_match", not grade_mc("Long reasoning.\n\nB) not a standalone answer", "B"))
+    chk("mc_option_letters_no_false_positive", not grade_mc("Compare A) alpha, B) beta, C) gamma.", "C"))
+    chk("mc_word_not_hallucinated", not grade_mc("Answer: Consider all choices carefully.", "C"))
+    chk("mc_invalid_letter_ignored", not grade_mc("Answer: E", "E", "ABCD"))
+    chk("mc_lowercase_ignored", not grade_mc("Antwort: a", "A", "ABCD"))
+    chk("mc_empty", not grade_mc("", "A"))
+    chk("mc_choice_helper", _choice_letter_from_value(2, "ABCD") == "C" and _choice_letter_from_value("b", "ABCD") == "B")
+
+    # 6. Thread-safe parallel execution with workers=2 (mock worker + locked handler)
+    pending = [(i, {"bench": "humaneval", "id": f"mock_{i}"}) for i in range(20)]
+    handler_events: list[int] = []
+    handler_active = [0]
+    handler_overlap = [False]
+
+    def _mock_worker(idx: int, it: dict[str, Any]) -> dict[str, Any]:
+        time.sleep(0.001 * ((idx * 7) % 5))
+        return {"bench": it["bench"], "id": it["id"], "pass": idx % 2 == 0,
+                "out_tokens": idx, "decode_tps": 1.0}
+
+    def _mock_handle(idx: int, it: dict[str, Any], rec: dict[str, Any]) -> None:
+        handler_active[0] += 1
+        if handler_active[0] > 1:
+            handler_overlap[0] = True
+        time.sleep(0.0005)
+        handler_events.append(idx)
+        handler_active[0] -= 1
+
+    par_res = _run_parallel_pending(pending, _mock_worker, _mock_handle, workers=2)
+    chk("workers2_all_done", len(par_res) == 20 and sorted(par_res) == list(range(20)))
+    chk("workers2_handle_once_each", len(handler_events) == 20 and sorted(handler_events) == list(range(20)))
+    chk("workers2_handle_serialized", not handler_overlap[0])
+    chk("workers2_deterministic_order",
+        [par_res[i]["id"] for i in sorted(par_res)] == [f"mock_{i}" for i in range(20)])
+
+    # 7. Markdown table render + new benchmark summaries
     md = render_markdown_table([{"meta": {"label": "A"}, "summary": {"humaneval": {"acc": 90.0, "avg_out": 150.0, "decode_tps": 210.0}}}])
     chk("md_table", "| `humaneval` |" in md and "90.0%" in md)
+    mc_records = [
+        {"bench": "mmlu_pro", "id": "1", "sub": "math", "pass": True, "error": "", "out_tokens": 10,
+         "reasoning_tokens": 0, "decode_tps": 100.0, "spec_avg": 1.0, "cap_hit": False},
+        {"bench": "mmlu_pro", "id": "2", "sub": "math", "pass": False, "error": "", "out_tokens": 12,
+         "reasoning_tokens": 0, "decode_tps": 100.0, "spec_avg": 1.0, "cap_hit": False},
+        {"bench": "mmmlu_de", "id": "3", "sub": "de", "pass": True, "error": "", "out_tokens": 8,
+         "reasoning_tokens": 0, "decode_tps": 100.0, "spec_avg": 1.0, "cap_hit": False},
+    ]
+    mc_sum = summarize_results(mc_records)
+    chk("summary_new_benches", mc_sum["mmlu_pro"]["acc"] == 50.0 and mc_sum["mmmlu_de"]["acc"] == 100.0, str(mc_sum))
+    md_new = render_markdown_table([{"meta": {"label": "A"}, "summary": mc_sum}])
+    chk("md_table_new_benches", "| `mmlu_pro` |" in md_new and "| `mmmlu_de` |" in md_new, md_new)
     print(f"SELF-TEST: {ok_n} passed, {fail_n} failed")
     return 0 if fail_n == 0 else 1
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Full Industry Benchmark Runner (HumanEval/HE+/IFEval/AIME/MBPP+)")
+    ap = argparse.ArgumentParser(description="Full Industry Benchmark Runner (HumanEval/HE+/IFEval/AIME/MBPP+/MMLU-Pro/MMMLU-DE)")
     ap.add_argument("--url", default="http://127.0.0.1:4469")
     ap.add_argument("--model", default="qwen4")
     ap.add_argument("--benchmarks", default="humaneval,ifeval,aime")
@@ -791,6 +1181,9 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--limit", type=int, default=0, help="0=full official split")
+    ap.add_argument("--workers", type=int, default=1, help="Parallel HTTP workers (default 1 = exact sequential)")
+    ap.add_argument("--mmlu-pro-per-cat", type=int, default=100, help="MMLU-Pro items per category when --limit 0 (0 = all 12,032)")
+    ap.add_argument("--mmmlu-de-size", type=int, default=500, help="MMMLU-DE stratified items when --limit 0 (0 = full split)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--compare", default="", help="Comma-separated JSON paths for paired comparison & table")
     ap.add_argument("--markdown-table", default="")
@@ -806,12 +1199,25 @@ def main() -> int:
         return run_self_test()
 
     benches = [b.strip() for b in args.benchmarks.split(",") if b.strip()]
+    if "all" in benches:
+        expanded: list[str] = []
+        for b in benches:
+            names = list(BENCH_BUILDERS.keys()) if b == "all" else [b]
+            for name in names:
+                if name not in expanded:
+                    expanded.append(name)
+        benches = expanded
     items: list[dict[str, Any]] = []
     for b in benches:
         if b not in BENCH_BUILDERS:
             sys.exit(f"Unknown benchmark: {b}")
         print(f"[load] {b} ...", flush=True)
-        loaded = BENCH_BUILDERS[b][1](args.limit)
+        if b == "mmlu_pro":
+            loaded = build_mmlu_pro(args.limit, args.mmlu_pro_per_cat)
+        elif b == "mmmlu_de":
+            loaded = build_mmmlu_de(args.limit, args.mmmlu_de_size)
+        else:
+            loaded = BENCH_BUILDERS[b][1](args.limit)
         print(f"[load] {b}: {len(loaded)} items", flush=True)
         items.extend(loaded)
 
@@ -830,49 +1236,54 @@ def main() -> int:
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     pf = open(partial_path, "a", encoding="utf-8")
     try:
-        for idx, it in enumerate(items):
-            key = f"{it['bench']}::{it['id']}"
-            if key in done_map:
-                records.append(done_map[key])
-                continue
-            try:
-                r = call_endpoint(
-                    args.url, args.model, it["prompt"], args.max_tokens, args.temperature,
-                    args.seed + idx, args.thinking_budget, args.reasoning_effort, args.timeout,
-                )
-                err = ""
-            except Exception as e:
-                r = {"content": "", "reasoning": "", "finish_reason": "error", "out_tokens": 0,
-                     "reasoning_tokens": 0, "decode_tps": 0.0, "spec_avg": 0.0, "wall_sec": 0.0, "cap_hit": False}
-                err = f"{type(e).__name__}: {e}"
+        if args.workers <= 1:
+            for idx, it in enumerate(items):
+                key = f"{it['bench']}::{it['id']}"
+                if key in done_map:
+                    records.append(done_map[key])
+                    continue
+                rec = evaluate_single_item(args, idx, it)
+                records.append(rec)
+                pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                if (idx + 1) % 10 == 0 or (idx + 1) == len(items):
+                    pf.flush()
+                    b_cur = it["bench"]
+                    b_rs = [x for x in records if x["bench"] == b_cur]
+                    b_acc = 100.0 * sum(1 for x in b_rs if x["pass"]) / max(len(b_rs), 1)
+                    print(f"  [{idx+1:4d}/{len(items)}] {b_cur:14s} running_acc={b_acc:5.1f}% "
+                          f"last={'PASS' if rec['pass'] else 'FAIL'} out={rec['out_tokens']:4d} tps={rec['decode_tps']:5.1f}", flush=True)
+        else:
+            committed: dict[int, dict[str, Any]] = {}
+            for idx, it in enumerate(items):
+                key = f"{it['bench']}::{it['id']}"
+                if key in done_map:
+                    committed[idx] = done_map[key]
+            pending = [
+                (idx, it) for idx, it in enumerate(items)
+                if f"{it['bench']}::{it['id']}" not in done_map
+            ]
+            progress_n = [len(committed)]
 
-            rec: dict[str, Any] = {
-                "bench": it["bench"], "id": it["id"], "sub": it.get("sub", ""),
-                "pass": False, "error": err, **r,
-            }
-            if not err:
-                b = it["bench"]
-                if b == "humaneval":
-                    ok, gerr = grade_humaneval(it, r["content"])
-                    rec["pass"], rec["grade_err"] = ok, gerr
-                elif b in ("humaneval_plus", "mbpp_plus"):
-                    bok, pok, gerr = grade_evalplus(it, r["content"])
-                    rec["base_pass"], rec["pass"], rec["grade_err"] = bok, pok, gerr
-                elif b == "ifeval":
-                    g = grade_ifeval_item(it, r["content"])
-                    rec.update(g)
-                    rec["pass"] = g["prompt_strict"]
-                elif b == "aime":
-                    rec["pass"] = grade_aime(r["content"], it["expected"])
-            records.append(rec)
-            pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            if (idx + 1) % 10 == 0 or (idx + 1) == len(items):
+            def _handle_parallel(idx: int, it: dict[str, Any], rec: dict[str, Any]) -> None:
+                committed[idx] = rec
+                pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 pf.flush()
-                b_cur = it["bench"]
-                b_rs = [x for x in records if x["bench"] == b_cur]
-                b_acc = 100.0 * sum(1 for x in b_rs if x["pass"]) / max(len(b_rs), 1)
-                print(f"  [{idx+1:4d}/{len(items)}] {b_cur:14s} running_acc={b_acc:5.1f}% "
-                      f"last={'PASS' if rec['pass'] else 'FAIL'} out={rec['out_tokens']:4d} tps={rec['decode_tps']:5.1f}", flush=True)
+                progress_n[0] += 1
+                if progress_n[0] % 10 == 0 or progress_n[0] == len(items):
+                    b_cur = it["bench"]
+                    b_rs = [x for x in committed.values() if x["bench"] == b_cur]
+                    b_acc = 100.0 * sum(1 for x in b_rs if x["pass"]) / max(len(b_rs), 1)
+                    print(f"  [{progress_n[0]:4d}/{len(items)}] {b_cur:14s} running_acc={b_acc:5.1f}% "
+                          f"last={'PASS' if rec['pass'] else 'FAIL'} out={rec['out_tokens']:4d} tps={rec['decode_tps']:5.1f}", flush=True)
+
+            par_results = _run_parallel_pending(
+                pending,
+                lambda idx, it: evaluate_single_item(args, idx, it),
+                _handle_parallel,
+                args.workers,
+            )
+            committed.update(par_results)
+            records = [committed[i] for i in sorted(committed)]
     finally:
         pf.close()
 

@@ -35,14 +35,16 @@ Verified local open-weights judges (HF API verified):
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import math
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 _FENCED_CODE_RE = re.compile(r"(```.*?```)", re.DOTALL)
 
@@ -244,6 +246,52 @@ def summarize_pairwise(records: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def evaluate_pair(
+    idx: int,
+    pid: str,
+    prompt_map: dict[str, str],
+    base_map: dict[str, dict[str, Any]],
+    cand_map: dict[str, dict[str, Any]],
+    args: Any,
+) -> dict[str, Any]:
+    prompt = prompt_map[pid]
+    a_txt = base_map[pid].get("content", "")
+    b_txt = cand_map[pid].get("content", "")
+    do_strip = (args.strip_markdown_mode == "always") or (args.strip_markdown_mode == "half" and idx % 2 == 1)
+    fwd = call_judge_endpoint(
+        args.judge_url, args.judge_model, prompt, a_txt, b_txt,
+        api_key=args.api_key, strip_markdown=do_strip,
+    )
+    swp = call_judge_endpoint(
+        args.judge_url, args.judge_model, prompt, b_txt, a_txt,
+        api_key=args.api_key, strip_markdown=do_strip,
+    )
+    return {"id": pid, "markdown_stripped": do_strip, **reconcile_swapped_judgments(fwd, swp)}
+
+
+def _run_parallel_pairs(
+    pending: list[tuple[int, str]],
+    worker: Callable[[int, str], dict[str, Any]],
+    handle: Callable[[int, str, dict[str, Any]], None],
+    workers: int,
+) -> dict[int, dict[str, Any]]:
+    """Run (idx, prompt_id) pairs in threads; `handle` (progress) is Lock-serialized."""
+    results: dict[int, dict[str, Any]] = {}
+    lock = threading.Lock()
+
+    def _task(idx: int, pid: str) -> None:
+        rec = worker(idx, pid)
+        with lock:
+            results[idx] = rec
+            handle(idx, pid, rec)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_task, idx, pid) for idx, pid in pending]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+    return results
+
+
 def run_self_test() -> int:
     ok = fail = 0
 
@@ -302,6 +350,7 @@ def main() -> int:
                     help="Strip cosmetic Markdown before judging to neutralize 0.10-0.76 style bias (arXiv:2604.23178)")
     ap.add_argument("--out", default="clarity_pairwise_judge.json")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=1, help="Parallel judge workers (default 1 = sequential)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -324,18 +373,40 @@ def main() -> int:
 
     records: list[dict[str, Any]] = []
     t0 = time.time()
-    for idx, pid in enumerate(common_ids, 1):
-        prompt = prompt_map[pid]
-        a_txt = base_map[pid].get("content", "")
-        b_txt = cand_map[pid].get("content", "")
-        do_strip = (args.strip_markdown_mode == "always") or (args.strip_markdown_mode == "half" and idx % 2 == 1)
-        fwd = call_judge_endpoint(args.judge_url, args.judge_model, prompt, a_txt, b_txt, api_key=args.api_key, strip_markdown=do_strip)
-        swp = call_judge_endpoint(args.judge_url, args.judge_model, prompt, b_txt, a_txt, api_key=args.api_key, strip_markdown=do_strip)
-        rec = {"id": pid, "markdown_stripped": do_strip, **reconcile_swapped_judgments(fwd, swp)}
-        records.append(rec)
-        if idx % 8 == 0 or idx == len(common_ids):
-            s = summarize_pairwise(records)
-            print(f"[judge {idx}/{len(common_ids)}] B_wins={s['wins_cand_B']} A_wins={s['wins_base_A']} ties={s['ties']} p={s['binomial_p_two_sided']}", flush=True)
+    if args.workers <= 1:
+        for idx, pid in enumerate(common_ids, 1):
+            prompt = prompt_map[pid]
+            a_txt = base_map[pid].get("content", "")
+            b_txt = cand_map[pid].get("content", "")
+            do_strip = (args.strip_markdown_mode == "always") or (args.strip_markdown_mode == "half" and idx % 2 == 1)
+            fwd = call_judge_endpoint(args.judge_url, args.judge_model, prompt, a_txt, b_txt, api_key=args.api_key, strip_markdown=do_strip)
+            swp = call_judge_endpoint(args.judge_url, args.judge_model, prompt, b_txt, a_txt, api_key=args.api_key, strip_markdown=do_strip)
+            rec = {"id": pid, "markdown_stripped": do_strip, **reconcile_swapped_judgments(fwd, swp)}
+            records.append(rec)
+            if idx % 8 == 0 or idx == len(common_ids):
+                s = summarize_pairwise(records)
+                print(f"[judge {idx}/{len(common_ids)}] B_wins={s['wins_cand_B']} A_wins={s['wins_base_A']} ties={s['ties']} p={s['binomial_p_two_sided']}", flush=True)
+    else:
+        pending = [(idx, pid) for idx, pid in enumerate(common_ids, 1)]
+        committed: dict[int, dict[str, Any]] = {}
+        progress_n = [0]
+
+        def _handle_parallel(idx: int, pid: str, rec: dict[str, Any]) -> None:
+            committed[idx] = rec
+            progress_n[0] += 1
+            if progress_n[0] % 8 == 0 or progress_n[0] == len(common_ids):
+                ordered = [committed[i] for i in sorted(committed)]
+                s = summarize_pairwise(ordered)
+                print(f"[judge {progress_n[0]}/{len(common_ids)}] B_wins={s['wins_cand_B']} A_wins={s['wins_base_A']} ties={s['ties']} p={s['binomial_p_two_sided']}", flush=True)
+
+        par_results = _run_parallel_pairs(
+            pending,
+            lambda idx, pid: evaluate_pair(idx, pid, prompt_map, base_map, cand_map, args),
+            _handle_parallel,
+            args.workers,
+        )
+        committed.update(par_results)
+        records = [committed[i] for i in sorted(committed)]
 
     summary = summarize_pairwise(records)
     out = {

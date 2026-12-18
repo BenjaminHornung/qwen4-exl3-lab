@@ -14,18 +14,21 @@ Evaluates:
   - Live `nefon-serve` telemetry: `think_tokens`, `answer_tokens`, `out_tokens`, `decode_tps`, `spec_avg`.
 
 Supports `--url`, `--thinking-budget`, `--reasoning-effort`, `--system-preset {none,two_zone}`,
-`--resume`, `--compare`, `--markdown`, and `--self-test` (offline CPU verification).
+`--workers` (parallel HTTP workers, default 1 = sequential), `--resume`, `--compare`,
+`--markdown`, and `--self-test` (offline CPU verification).
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 # ---------------------------------------------------------------------------
 # System prompts (aligned with V3_CRYSTAL_THINK_PLAN Zone Contract)
@@ -981,6 +984,56 @@ def evaluate_clarity_gate(cand_summary: dict[str, Any], base_summary: dict[str, 
     }
 
 
+def evaluate_prompt_item(args: Any, it: dict[str, Any], system_prompt: str) -> dict[str, Any]:
+    try:
+        r = call_endpoint(
+            args.url, args.model, it["prompt"],
+            system=system_prompt,
+            reasoning_effort=args.reasoning_effort,
+            thinking_budget=args.thinking_budget,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            seed=args.seed,
+        )
+        sc = score_clarity_response(it, r["content"], r["reasoning_content"])
+        return {
+            "id": it["id"], "domain": it["domain"], **sc,
+            "out_tokens": r["out_tokens"], "think_tokens": r["think_tokens"],
+            "answer_tokens": r["answer_tokens"], "wall_s": r["wall_s"],
+            "decode_tps": r["decode_tps"], "spec_avg": r["spec_avg"],
+            "finish_reason": r["finish_reason"],
+            "content": r["content"], "reasoning_content": r["reasoning_content"],
+        }
+    except Exception as e:
+        return {
+            "id": it["id"], "domain": it["domain"], "lang": it["lang"],
+            "error": f"{type(e).__name__}: {e}", "clarity_score": 0.0,
+        }
+
+
+def _run_parallel_pending(
+    pending: list[tuple[int, dict[str, Any]]],
+    worker: Callable[[int, dict[str, Any]], dict[str, Any]],
+    handle: Callable[[int, dict[str, Any], dict[str, Any]], None],
+    workers: int,
+) -> dict[int, dict[str, Any]]:
+    """Run pending prompts in threads; `handle` (partial append + progress) is Lock-serialized."""
+    results: dict[int, dict[str, Any]] = {}
+    lock = threading.Lock()
+
+    def _task(pos: int, item: dict[str, Any]) -> None:
+        rec = worker(pos, item)
+        with lock:
+            results[pos] = rec
+            handle(pos, item, rec)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_task, pos, item) for pos, item in pending]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+    return results
+
+
 def run_self_test() -> int:
     ok_n = fail_n = 0
 
@@ -1071,6 +1124,7 @@ def main() -> int:
     ap.add_argument("--system", default="")
     ap.add_argument("--system-preset", choices=sorted(SYSTEM_PRESETS.keys()), default="none")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=1, help="Parallel HTTP workers (default 1 = sequential)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out", default="clarity_gate_out.json")
     ap.add_argument("--compare", default="")
@@ -1098,42 +1152,47 @@ def main() -> int:
     records: list[dict[str, Any]] = []
     t0 = time.time()
     with open(partial_path, "a", encoding="utf-8") as pf:
-        for idx, it in enumerate(prompts, 1):
-            if it["id"] in done_map:
-                records.append(done_map[it["id"]])
-                continue
-            try:
-                r = call_endpoint(
-                    args.url, args.model, it["prompt"],
-                    system=system_prompt,
-                    reasoning_effort=args.reasoning_effort,
-                    thinking_budget=args.thinking_budget,
-                    max_tokens=args.max_tokens,
-                    temperature=args.temperature,
-                    seed=args.seed,
-                )
-                sc = score_clarity_response(it, r["content"], r["reasoning_content"])
-                rec = {
-                    "id": it["id"], "domain": it["domain"], **sc,
-                    "out_tokens": r["out_tokens"], "think_tokens": r["think_tokens"],
-                    "answer_tokens": r["answer_tokens"], "wall_s": r["wall_s"],
-                    "decode_tps": r["decode_tps"], "spec_avg": r["spec_avg"],
-                    "finish_reason": r["finish_reason"],
-                    "content": r["content"], "reasoning_content": r["reasoning_content"],
-                }
-            except Exception as e:
-                rec = {
-                    "id": it["id"], "domain": it["domain"], "lang": it["lang"],
-                    "error": f"{type(e).__name__}: {e}", "clarity_score": 0.0,
-                }
-            records.append(rec)
-            pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            pf.flush()
-            if idx % 8 == 0 or idx == len(prompts):
-                ok_rows = [x for x in records if not x.get("error")]
-                avg_c = _mean([float(x["clarity_score"]) for x in ok_rows])
-                avg_t = _mean([float(x.get("think_tokens", 0)) for x in ok_rows])
-                print(f"[clarity {idx:2d}/{len(prompts)}] score={avg_c:.2f} think_tok={avg_t:.1f}", flush=True)
+        if args.workers <= 1:
+            for idx, it in enumerate(prompts, 1):
+                if it["id"] in done_map:
+                    records.append(done_map[it["id"]])
+                    continue
+                rec = evaluate_prompt_item(args, it, system_prompt)
+                records.append(rec)
+                pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                pf.flush()
+                if idx % 8 == 0 or idx == len(prompts):
+                    ok_rows = [x for x in records if not x.get("error")]
+                    avg_c = _mean([float(x["clarity_score"]) for x in ok_rows])
+                    avg_t = _mean([float(x.get("think_tokens", 0)) for x in ok_rows])
+                    print(f"[clarity {idx:2d}/{len(prompts)}] score={avg_c:.2f} think_tok={avg_t:.1f}", flush=True)
+        else:
+            committed: dict[int, dict[str, Any]] = {}
+            for pos, it in enumerate(prompts):
+                if it["id"] in done_map:
+                    committed[pos] = done_map[it["id"]]
+            pending = [(pos, it) for pos, it in enumerate(prompts) if it["id"] not in done_map]
+            progress_n = [len(committed)]
+
+            def _handle_parallel(pos: int, it: dict[str, Any], rec: dict[str, Any]) -> None:
+                committed[pos] = rec
+                pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                pf.flush()
+                progress_n[0] += 1
+                if progress_n[0] % 8 == 0 or progress_n[0] == len(prompts):
+                    ok_rows = [x for x in committed.values() if not x.get("error")]
+                    avg_c = _mean([float(x["clarity_score"]) for x in ok_rows])
+                    avg_t = _mean([float(x.get("think_tokens", 0)) for x in ok_rows])
+                    print(f"[clarity {progress_n[0]:2d}/{len(prompts)}] score={avg_c:.2f} think_tok={avg_t:.1f}", flush=True)
+
+            par_results = _run_parallel_pending(
+                pending,
+                lambda pos, it: evaluate_prompt_item(args, it, system_prompt),
+                _handle_parallel,
+                args.workers,
+            )
+            committed.update(par_results)
+            records = [committed[i] for i in sorted(committed)]
 
     summary = summarize_results([r for r in records if not r.get("error")])
     base_summary = None

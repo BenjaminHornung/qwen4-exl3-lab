@@ -10,22 +10,25 @@ Designed to complement:
   - scripts/run_bfcl_v4_local.sh         (Official BFCL V4 Core: 4,441 + 465 tool/memory cases)
   - scripts/run_harbor_tb4_and_swepro.sh (Official Harbor: Terminal-Bench 4.1 & SWE-bench Pro V2 HARD-51)
 
-Supports --resume, --prewarm-cache, --thinking-budget, --reasoning-effort, --prompt-mode {instruct,complete},
---compare, --markdown-table, and --self-test.
+Supports --workers (parallel HTTP workers, default 1 = sequential), --resume, --prewarm-cache,
+--thinking-budget, --reasoning-effort, --prompt-mode {instruct,complete}, --compare,
+--markdown-table, and --self-test.
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import urllib.request
-from typing import Any
+from typing import Any, Callable
 
 _FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 
@@ -217,6 +220,52 @@ def render_markdown_table(runs: list[dict[str, Any]]) -> str:
     return "\n".join([hdr, sep, row])
 
 
+def evaluate_task(args: Any, row: dict[str, Any]) -> dict[str, Any]:
+    tid = str(row["task_id"])
+    prompt = str(row["instruct_prompt"] if args.prompt_mode == "instruct" else row["complete_prompt"])
+    ep = str(row.get("entry_point") or "task_func")
+    code_prompt = str(row.get("code_prompt") or "")
+    try:
+        r = call_endpoint(
+            args.url, args.model, prompt,
+            max_tokens=args.max_tokens, temperature=args.temperature, seed=args.seed,
+            reasoning_effort=args.reasoning_effort, thinking_budget=args.thinking_budget,
+        )
+        code = extract_python_code(r["content"], entry_point=ep, code_prompt=code_prompt)
+        passed, fail_reason = run_unittest_sandbox(code, str(row["test"]), timeout=args.sandbox_timeout)
+        return {
+            "task_id": tid, "pass": passed, "fail_reason": fail_reason, "error": "",
+            "out_tokens": r["out_tokens"], "think_tokens": r["think_tokens"],
+            "finish_reason": r["finish_reason"], "decode_tps": r["decode_tps"], "spec_avg": r["spec_avg"],
+            "wall_s": r["wall_s"],
+        }
+    except Exception as e:
+        return {"task_id": tid, "pass": False, "fail_reason": "", "error": f"{type(e).__name__}: {e}", "out_tokens": 0, "think_tokens": 0, "decode_tps": 0.0, "spec_avg": 0.0}
+
+
+def _run_parallel_pending(
+    pending: list[tuple[int, dict[str, Any]]],
+    worker: Callable[[int, dict[str, Any]], dict[str, Any]],
+    handle: Callable[[int, dict[str, Any], dict[str, Any]], None],
+    workers: int,
+) -> dict[int, dict[str, Any]]:
+    """Run pending rows in threads; `handle` (partial append + progress) is Lock-serialized."""
+    results: dict[int, dict[str, Any]] = {}
+    lock = threading.Lock()
+
+    def _task(pos: int, row: dict[str, Any]) -> None:
+        rec = worker(pos, row)
+        with lock:
+            results[pos] = rec
+            handle(pos, row, rec)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [ex.submit(_task, pos, row) for pos, row in pending]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
+    return results
+
+
 def run_self_test() -> int:
     ok = fail = 0
 
@@ -268,6 +317,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--sandbox-timeout", type=float, default=15.0)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--workers", type=int, default=1, help="Parallel HTTP workers (default 1 = sequential)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--out", default="hardbench_bcb_hard.json")
     ap.add_argument("--compare", default="")
@@ -300,36 +350,48 @@ def main() -> int:
     records: list[dict[str, Any]] = []
     t0 = time.time()
     with open(partial_path, "a", encoding="utf-8") as pf:
-        for idx, row in enumerate(rows, 1):
-            tid = str(row["task_id"])
-            if tid in done_map:
-                records.append(done_map[tid])
-                continue
-            prompt = str(row["instruct_prompt"] if args.prompt_mode == "instruct" else row["complete_prompt"])
-            ep = str(row.get("entry_point") or "task_func")
-            code_prompt = str(row.get("code_prompt") or "")
-            try:
-                r = call_endpoint(
-                    args.url, args.model, prompt,
-                    max_tokens=args.max_tokens, temperature=args.temperature, seed=args.seed,
-                    reasoning_effort=args.reasoning_effort, thinking_budget=args.thinking_budget,
-                )
-                code = extract_python_code(r["content"], entry_point=ep, code_prompt=code_prompt)
-                passed, fail_reason = run_unittest_sandbox(code, str(row["test"]), timeout=args.sandbox_timeout)
-                rec = {
-                    "task_id": tid, "pass": passed, "fail_reason": fail_reason, "error": "",
-                    "out_tokens": r["out_tokens"], "think_tokens": r["think_tokens"],
-                    "finish_reason": r["finish_reason"], "decode_tps": r["decode_tps"], "spec_avg": r["spec_avg"],
-                    "wall_s": r["wall_s"],
-                }
-            except Exception as e:
-                rec = {"task_id": tid, "pass": False, "fail_reason": "", "error": f"{type(e).__name__}: {e}", "out_tokens": 0, "think_tokens": 0, "decode_tps": 0.0, "spec_avg": 0.0}
-            records.append(rec)
-            pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            pf.flush()
-            if idx % 10 == 0 or idx == len(rows):
-                acc = 100.0 * sum(1 for x in records if x["pass"]) / len(records)
-                print(f"  [{idx:3d}/{len(rows)}] bcb_hard acc={acc:5.1f}% last={'PASS' if rec['pass'] else 'FAIL'} out={rec['out_tokens']:4d} tps={rec['decode_tps']:.1f}", flush=True)
+        if args.workers <= 1:
+            for idx, row in enumerate(rows, 1):
+                tid = str(row["task_id"])
+                if tid in done_map:
+                    records.append(done_map[tid])
+                    continue
+                rec = evaluate_task(args, row)
+                records.append(rec)
+                pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                pf.flush()
+                if idx % 10 == 0 or idx == len(rows):
+                    acc = 100.0 * sum(1 for x in records if x["pass"]) / len(records)
+                    print(f"  [{idx:3d}/{len(rows)}] bcb_hard acc={acc:5.1f}% last={'PASS' if rec['pass'] else 'FAIL'} out={rec['out_tokens']:4d} tps={rec['decode_tps']:.1f}", flush=True)
+        else:
+            committed: dict[int, dict[str, Any]] = {}
+            for pos, row in enumerate(rows):
+                tid = str(row["task_id"])
+                if tid in done_map:
+                    committed[pos] = done_map[tid]
+            pending = [
+                (pos, row) for pos, row in enumerate(rows)
+                if str(row["task_id"]) not in done_map
+            ]
+            progress_n = [len(committed)]
+
+            def _handle_parallel(pos: int, row: dict[str, Any], rec: dict[str, Any]) -> None:
+                committed[pos] = rec
+                pf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                pf.flush()
+                progress_n[0] += 1
+                if progress_n[0] % 10 == 0 or progress_n[0] == len(rows):
+                    acc = 100.0 * sum(1 for x in committed.values() if x["pass"]) / max(1, len(committed))
+                    print(f"  [{progress_n[0]:3d}/{len(rows)}] bcb_hard acc={acc:5.1f}% last={'PASS' if rec['pass'] else 'FAIL'} out={rec['out_tokens']:4d} tps={rec['decode_tps']:.1f}", flush=True)
+
+            par_results = _run_parallel_pending(
+                pending,
+                lambda pos, row: evaluate_task(args, row),
+                _handle_parallel,
+                args.workers,
+            )
+            committed.update(par_results)
+            records = [committed[i] for i in sorted(committed)]
 
     n = max(1, len(records))
     tps_vals = [x["decode_tps"] for x in records if x.get("decode_tps", 0) > 0]
