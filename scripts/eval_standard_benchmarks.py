@@ -53,13 +53,29 @@ def _fetch_hf_rest(dataset: str, config: str, split: str, max_rows: int = 2000) 
 
 
 def load_hf_rows(dataset: str, config: str | None, split: str, max_rows: int = 2000) -> list[dict[str, Any]]:
+    cache_dir = os.path.join(os.path.expanduser("~"), ".cache", "nefon_bench")
+    os.makedirs(cache_dir, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{dataset}__{config or 'default'}__{split}__{max_rows}")
+    cache_fp = os.path.join(cache_dir, f"{slug}.json")
+    if os.path.exists(cache_fp):
+        try:
+            cached = json.load(open(cache_fp, encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                return cached
+        except Exception:
+            pass
     try:
         from datasets import load_dataset  # type: ignore
         ds = load_dataset(dataset, config, split=split) if config else load_dataset(dataset, split=split)
-        out = [dict(r) for r in ds]
-        return out[:max_rows]
+        out = [dict(r) for r in ds][:max_rows]
     except Exception:
-        return _fetch_hf_rest(dataset, config or "default", split, max_rows=max_rows)
+        out = _fetch_hf_rest(dataset, config or "default", split, max_rows=max_rows)
+    if out:
+        try:
+            json.dump(out, open(cache_fp, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+    return out
 
 
 # ---------------------------------------------------------------------------
