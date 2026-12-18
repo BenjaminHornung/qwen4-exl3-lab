@@ -89,7 +89,7 @@ def build_stage_a_cmd(repo: str, merged_v2_dir: str, rollouts_jsonl: str, out_di
         f"--model {shlex.quote(merged_v2_dir)} "
         f"--rollouts-jsonl {shlex.quote(rollouts_jsonl)} "
         f"--out-dir {shlex.quote(out_dir)} "
-        f"--two-zone-loss 1 --teacher-system-preset two_zone --teacher-mode frozen "
+        f"--two-zone-loss 1 --teacher-system-preset two_zone --teacher-mode base "
         f"--teacher-context hint --divergence reverse_kl --preserve-reconsideration-kl "
         f"--think-kl-weight 1.5 --answer-kl-weight 1.0 --think-close-kl-weight 4.0 "
         f"--think-nll-weight 0.05 --answer-nll-weight 0.20 --skip-first-k-kl 4 "
@@ -264,6 +264,16 @@ def main() -> int:
     os.makedirs(ds_dir, exist_ok=True)
     opsdc_prompts = hf_hub_download(ASSETS_REPO, "v3_datasets/v3_opsdc_prompts.jsonl", repo_type="dataset", local_dir=ds_dir)
     cpo_pairs = hf_hub_download(ASSETS_REPO, "v3_datasets/v3_clarity_cpo_pairs.jsonl", repo_type="dataset", local_dir=ds_dir)
+    # Defensively guarantee every prompt row has an `id` field for generate_tier2_rollouts.py
+    fixed_prompts = "/tmp/v3_opsdc_prompts_with_id.jsonl"
+    with open(opsdc_prompts, encoding="utf-8") as fin, open(fixed_prompts, "w", encoding="utf-8") as fout:
+        for idx, ln in enumerate(fin):
+            if not ln.strip():
+                continue
+            row = json.loads(ln)
+            row.setdefault("id", f"v3_{idx:04d}")
+            fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+    opsdc_prompts = fixed_prompts
     log(f"downloaded P1 datasets: opsdc={opsdc_prompts}, cpo={cpo_pairs}")
 
     # Step 1: Build lossless BF16 v2 base (v1 + c3v2_c2_gdn0x_r64, MTP preserved)

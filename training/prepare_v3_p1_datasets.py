@@ -640,7 +640,7 @@ def build_v3_opsdc_prompts(clarity_pairs: list[dict[str, Any]], out_path: Path, 
         if h in seen_p:
             return
         seen_p.add(h)
-        rows.append({"prompt": p, "category": category, "hint": hint, "system": TWO_ZONE_SYSTEM})
+        rows.append({"id": f"v3_{len(rows):04d}", "prompt": p, "category": category, "hint": hint, "system": TWO_ZONE_SYSTEM})
 
     # 1. Existing Tier-2 prompts (reasoning/math/MBPP/tool/DE)
     t2_fp = REPO_ROOT / "training" / "tier2_prompts.jsonl"

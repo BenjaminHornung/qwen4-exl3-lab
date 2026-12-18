@@ -176,10 +176,16 @@ def _extract_hidden_and_lm_head(model: nn.Module, input_ids: torch.Tensor) -> tu
     base = model
     if hasattr(base, "get_base_model"):
         base = base.get_base_model()
-    lm_head = getattr(base, "lm_head", None) or getattr(model, "lm_head", None)
+    lm_head = (
+        getattr(base, "lm_head", None)
+        or (base.get_output_embeddings() if hasattr(base, "get_output_embeddings") else None)
+        or getattr(model, "lm_head", None)
+    )
     inner = getattr(base, "model", None) or getattr(model, "model", None)
     if lm_head is not None and inner is not None:
-        out = inner(input_ids=input_ids, use_cache=False, return_dict=True)
+        # Handle both CausalLM (`model`) and Qwen4 VLM (`model.language_model`)
+        lm_inner = getattr(inner, "language_model", None) or inner
+        out = lm_inner(input_ids=input_ids, use_cache=False, return_dict=True)
         return out.last_hidden_state, lm_head
     raise RuntimeError("Model does not expose `.model` + `.lm_head` for chunked CPO backward")
 
