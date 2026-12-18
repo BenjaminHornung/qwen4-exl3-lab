@@ -374,8 +374,19 @@ def main() -> None:
             )
             log(f"using measured recipe -> {recipe_path}")
 
-    work_dir = f"/tmp/exl3_work_{recipe_stem}"
-    shutil.rmtree(work_dir, ignore_errors=True)
+    # Prefer /dev/shm RAMDISK (87 GB free on Colab G4!) for 3x17 GB exl3 checkpoints -> avoids overlay ENOSPC & 10x faster saves!
+    work_root = "/tmp"
+    if os.path.isdir("/dev/shm"):
+        try:
+            shm_free_gb = shutil.disk_usage("/dev/shm").free / (1024 ** 3)
+            if shm_free_gb >= 60.0:
+                work_root = "/dev/shm"
+        except OSError:
+            pass
+    for old_w in (f"/tmp/exl3_work_{recipe_stem}", f"/dev/shm/exl3_work_{recipe_stem}"):
+        shutil.rmtree(old_w, ignore_errors=True)
+    work_dir = os.path.join(work_root, f"exl3_work_{recipe_stem}")
+    log(f"using work_dir={work_dir} (free={shutil.disk_usage(work_root).free / (1024**3):.1f} GiB)")
     os.makedirs(work_dir, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
     convert_script = os.path.join(REPO, "exl3_v5", "convert_model_v5.py")
@@ -411,6 +422,7 @@ def main() -> None:
         loc = f"{up_repo}/tree/main/{up_sub}" if up_sub else up_repo
         log(f"uploaded -> https://huggingface.co/{loc}")
 
+    shutil.rmtree(work_dir, ignore_errors=True)
     log(f"C6_COMPLETE recipe={os.path.basename(recipe_path)} out_dir={out_dir} in {(time.time() - t0) / 60:.1f} min")
 
 

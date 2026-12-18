@@ -401,15 +401,23 @@ def main() -> int:
                 check=False,
             )
 
-    # Free temporary benchmark caches (/tmp/merged_v2_bf16, Mistral-Nemo judge cache) before EXL3 quantization
+    # Free temporary benchmark/work caches before EXL3 quantization
     shutil.rmtree("/tmp/merged_v2_bf16", ignore_errors=True)
     shutil.rmtree("/tmp/merged_v3_stageA_bf16", ignore_errors=True)
-    run("rm -rf /root/.cache/huggingface/hub/models--mistralai--Mistral-Nemo-Instruct-2407 /tmp/exl3_v3_* 2>/dev/null || true", check=False)
+    run("rm -rf /root/.cache/huggingface/hub/models--mistralai--Mistral-Nemo-Instruct-2407 /tmp/exl3_v3_* /tmp/exl3_work_* /dev/shm/exl3_work_* 2>/dev/null || true", check=False)
 
-    # Step 5: Quantize & publish EXL3-v5 PUBLIC repos
+    # Step 5: Quantize & publish EXL3-v5 PUBLIC repos (skip any already published!)
+    api_pub = HfApi(token=hf_token)
     for rec_file, suffix in recipes:
         out_q = f"/tmp/exl3_v3_{suffix.replace('.', 'p')}"
         repo_pub = f"{upload_prefix}-{suffix}"
+        try:
+            sibs = api_pub.repo_info(repo_pub, repo_type="model").siblings
+            if any(f.rfilename.endswith(".safetensors") for f in sibs):
+                log(f"Step 5: SKIPPED {repo_pub} (already published on HF)")
+                continue
+        except Exception:
+            pass
         log(f"Step 5: Quantizing {rec_file} -> {repo_pub} (PUBLIC) ...")
         run(
             f"{shlex.quote(sys.executable)} -u {shlex.quote(os.path.join(REPO, 'scripts', 'colab_run_c6_exl3.py'))}",
