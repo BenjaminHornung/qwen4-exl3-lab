@@ -26,7 +26,7 @@ if [ ! -x "$VENV/bin/bfcl" ]; then
   echo "[bfcl] Creating isolated venv at $VENV and installing bfcl-eval ..."
   python3 -m venv "$VENV"
   "$VENV/bin/pip" install -q --upgrade pip
-  "$VENV/bin/pip" install -q bfcl-eval
+  "$VENV/bin/pip" install -q bfcl-eval soundfile
 fi
 
 echo "[bfcl] version/help check:"
