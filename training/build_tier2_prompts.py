@@ -36,6 +36,7 @@ Zero-leakage filter (§4), fails closed:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import os
@@ -95,10 +96,104 @@ FORBIDDEN_SPLITS = {("google-research-datasets/mbpp", "full", "test"),
                     ("google-research-datasets/mbpp", "sanitized", "test")}
 FORBIDDEN_DATASETS = set(DENY_DATASETS) | {"juletxara/mgsm", "HuggingFaceH4/MATH-500"}
 PROBE_TOOL_NAMES = {name for name, _ in TOOL_SPECS}
+MBPP_DATASET = "google-research-datasets/mbpp"
 
 
 def log(msg):
     print(msg, flush=True)
+
+
+def _norm_task_id(value):
+    if value is None or isinstance(value, bool):
+        return "" if value is None else str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _prompt_hash(text):
+    return hashlib.sha256(normalize_text(text or "").encode("utf-8")).hexdigest()
+
+
+def build_mbpp_denylist_from_rows(rows):
+    """Exact held-out MBPP task_ids + normalized prompt hashes (fail-closed guards)."""
+    ids, hashes = set(), set()
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        tid = _norm_task_id(row.get("task_id"))
+        if tid:
+            ids.add(tid)
+        for col in ("prompt", "text"):
+            value = row.get(col)
+            if isinstance(value, str) and value.strip():
+                hashes.add(_prompt_hash(value))
+    return {"task_ids": ids, "prompt_hashes": hashes}
+
+
+def build_mbpp_denylist_from_baseline(path=BASELINE_V2):
+    ids, hashes = set(), set()
+    if not path or not os.path.exists(path):
+        return {"task_ids": ids, "prompt_hashes": hashes}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        items = data.get("items", []) if isinstance(data, dict) else []
+    except Exception:
+        return {"task_ids": ids, "prompt_hashes": hashes}
+    for it in items:
+        name = str(it.get("name") or "")
+        m = re.match(r"^mbpp_(\d+)_(?:1test|3test)$", name)
+        if not m:
+            continue
+        ids.add(m.group(1))
+        raw = str(it.get("prompt") or "").split("\nShown test", 1)[0].strip()
+        raw = re.sub(r"\s+Name the function `[^`]+`\.$", "", raw).strip()
+        if raw:
+            hashes.add(_prompt_hash(raw))
+    return {"task_ids": ids, "prompt_hashes": hashes}
+
+
+def load_mbpp_denylist(offline=False, baseline_path=BASELINE_V2):
+    """Load held-out MBPP sanitized/test IDs (+ prompt hashes) for exact MBPP filtering."""
+    base = build_mbpp_denylist_from_baseline(baseline_path)
+    ids, hashes = set(base["task_ids"]), set(base["prompt_hashes"])
+    if not offline:
+        rows = fetch_rows(MBPP_DATASET, "sanitized", "test", 300)
+        if not rows:
+            raise SystemExit("[leak] FAIL CLOSED: could not fetch MBPP sanitized/test denylist")
+        fetched = build_mbpp_denylist_from_rows(rows)
+        ids |= fetched["task_ids"]
+        hashes |= fetched["prompt_hashes"]
+    if not ids and not hashes:
+        raise SystemExit(
+            "[leak] FAIL CLOSED: MBPP held-out denylist empty "
+            "(run online or pass --mbpp-id-denylist 0)"
+        )
+    return {"task_ids": ids, "prompt_hashes": hashes}
+
+
+def mbpp_denylist_reason(item, raw_row, denylist):
+    """Return a drop reason when an MBPP row collides with held-out MBPP ID or exact prompt."""
+    denylist = denylist or {}
+    ids = denylist.get("task_ids") or set()
+    hashes = denylist.get("prompt_hashes") or set()
+    if raw_row is not None:
+        tid = _norm_task_id(raw_row.get("task_id"))
+        if tid and tid in ids:
+            return "heldout_mbpp_task_id"
+    for key in ("raw_prompt", "prompt"):
+        text = item.get(key)
+        if isinstance(text, str) and text.strip() and _prompt_hash(text) in hashes:
+            return "heldout_mbpp_exact"
+    if raw_row is not None:
+        for col in ("text", "prompt"):
+            value = raw_row.get(col)
+            if isinstance(value, str) and value.strip() and _prompt_hash(value) in hashes:
+                return "heldout_mbpp_exact"
+    return None
 
 
 def clip(text, n=HINT_CHARS):
@@ -127,16 +222,117 @@ def conv_math(name, row):
             "hint": hint, "category": "math", "verify": "math", "answer": answer}
 
 
-def conv_mbpp(name, row):
+def _mbpp_structure_hint(code, tests):
+    """PS-OPSD problem-structure hint: signature/arity, return type, edges, 2 shown tests.
+
+    Never pastes the reference solution body.
+    """
+    fn_name = ""
+    if tests:
+        m = re.search(r"assert\s+([A-Za-z_]\w*)\s*\(", str(tests[0]))
+        if m:
+            fn_name = m.group(1)
+    node = None
+    try:
+        tree = ast.parse(code)
+        defs = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        if fn_name:
+            node = next((n for n in defs if n.name == fn_name), None)
+        node = node or (defs[0] if defs else None)
+    except Exception:
+        node = None
+    sig_text, arity_text, ann_type = fn_name or "unknown", "unknown", ""
+    if node is not None:
+        try:
+            params = ast.unparse(node.args)
+        except Exception:
+            params = ""
+        sig_text = f"{node.name}({params})"
+        pos = list(getattr(node.args, "posonlyargs", [])) + list(node.args.args)
+        req = max(0, len(pos) - len(node.args.defaults))
+        parts = [f"{len(pos)} positional"]
+        if node.args.kwonlyargs:
+            parts.append(f"{len(node.args.kwonlyargs)} keyword-only")
+        parts.append(f"{req} required")
+        arity_text = ", ".join(parts)
+        if node.returns is not None:
+            try:
+                ann_type = ast.unparse(node.returns)
+            except Exception:
+                ann_type = ""
+    inferred, edge_bits, seen_types = [], [], set()
+    for t in tests or []:
+        try:
+            ttree = ast.parse(str(t))
+        except Exception:
+            continue
+        for an in ast.walk(ttree):
+            if isinstance(an, ast.Assert):
+                test = an.test
+                if (isinstance(test, ast.Compare) and len(test.ops) == 1
+                        and isinstance(test.ops[0], (ast.Eq, ast.Is))):
+                    try:
+                        expected = ast.literal_eval(test.comparators[0])
+                        typ = type(expected).__name__
+                        if typ not in inferred:
+                            inferred.append(typ)
+                    except Exception:
+                        pass
+            if isinstance(an, ast.Call) and isinstance(an.func, ast.Name):
+                for arg_node in an.args:
+                    try:
+                        val = ast.literal_eval(arg_node)
+                    except Exception:
+                        continue
+                    vtyp = type(val).__name__
+                    if vtyp in seen_types:
+                        continue
+                    seen_types.add(vtyp)
+                    if isinstance(val, (list, tuple)):
+                        edge_bits.append("empty/single-element/duplicate collection inputs")
+                    elif isinstance(val, str):
+                        edge_bits.append("empty, single-character, and mixed-case strings")
+                    elif isinstance(val, bool):
+                        edge_bits.append("both True and False branches")
+                    elif isinstance(val, int):
+                        edge_bits.append("zero and negative integers")
+                    elif isinstance(val, float):
+                        edge_bits.append("zero and negative numbers")
+                    elif isinstance(val, dict):
+                        edge_bits.append("empty dict and missing keys")
+                    elif isinstance(val, set):
+                        edge_bits.append("empty set and single-element set")
+    if not edge_bits:
+        edge_bits.append("empty inputs, zero/negative values, and boundary cases")
+    ret_type = ann_type or (", ".join(inferred) if inferred else "not annotated")
+    shown = [str(t) for t in (tests or [])[:2]]
+    lines = [
+        "PS-OPSD problem-structure hint (no reference solution):",
+        f"- Function signature: `{sig_text}`; arity: {arity_text}",
+        f"- Return type: {ret_type}",
+        f"- Edge cases: {'; '.join(edge_bits[:4])}",
+        f"- Shown tests ({len(shown)}):",
+    ]
+    lines.extend(f"  {i + 1}. `{t}`" for i, t in enumerate(shown))
+    return "\n".join(lines)
+
+
+def conv_mbpp(name, row, hint_mode="solution"):
     tests = [t for t in (row.get("test_list") or []) if isinstance(t, str)]
     text, code = str(row.get("text") or "").strip(), str(row.get("code") or "").strip()
     if not tests or not text or not code:
         return None
+    if hint_mode not in ("solution", "structure"):
+        raise ValueError(f"unknown coding hint mode: {hint_mode}")
     fn = re.search(r"assert\s+([A-Za-z_]\w*)\s*\(", tests[0])
     fn_hint = f" Name the function `{fn.group(1)}`." if fn else ""
+    if hint_mode == "structure":
+        hint = _mbpp_structure_hint(code, tests)
+    else:
+        hint = f"Reference solution:\n```python\n{code}\n```\nIt passes:\n" + "\n".join(tests)
     return {"raw_prompt": text,
             "prompt": f"{text}{fn_hint} Example test: `{tests[0]}`. Return only a Python code block.",
-            "hint": f"Reference solution:\n```python\n{code}\n```\nIt passes:\n" + "\n".join(tests),
+            "hint": hint,
             "category": "code", "verify": "code_assert", "tests": tests,
             "setup": str(row.get("test_setup_code") or "")}
 
@@ -347,19 +543,35 @@ def build_indices(texts):
     return strict, sec4
 
 
-def leak_reason(item, raw_row, strict, sec4):
+def leak_reason(item, raw_row, strict, sec4, source="", mbpp_denylist=None,
+                mbpp_id_denylist=False):
     if raw_row is not None:
         m = metadata_leak(raw_row)
         if m:
             return "benchmark_metadata"
-    if is_leaked(item["raw_prompt"], strict) or is_leaked(item["prompt"], strict):
-        return "heldout_ngram_strict"
+    is_mbpp = (source == MBPP_DATASET or str(source).startswith("mbpp")
+               or (not source and raw_row is not None
+                   and "task_id" in raw_row and "test_list" in raw_row and "text" in raw_row))
     block = item["prompt"] + "\n" + item.get("hint", "") + "\n" + json.dumps(
         {k: item[k] for k in ("answer", "tests", "test_code", "expected_calls") if k in item},
         ensure_ascii=False, sort_keys=True, default=str)
-    r = sec4.check(item["prompt"]) or sec4.check(block)
-    if r:
-        return "heldout_" + r.split(":")[0]
+    if is_mbpp and mbpp_id_denylist:
+        if mbpp_denylist is None:
+            raise ValueError("mbpp_id_denylist requires a non-None mbpp_denylist")
+        r = mbpp_denylist_reason(item, raw_row, mbpp_denylist)
+        if r:
+            return r
+        # Belt-and-suspenders exact hash only; no broad 8-gram filter on MBPP code/tests.
+        for text in (item["prompt"], block):
+            norm = normalize_text(text)
+            if norm and hashlib.sha256(norm.encode("utf-8")).hexdigest() in getattr(sec4, "exact", set()):
+                return "heldout_exact"
+    else:
+        if is_leaked(item["raw_prompt"], strict) or is_leaked(item["prompt"], strict):
+            return "heldout_ngram_strict"
+        r = sec4.check(item["prompt"]) or sec4.check(block)
+        if r:
+            return "heldout_" + r.split(":")[0]
     if item["category"] == "tool" and tool_names(item) & PROBE_TOOL_NAMES:
         return "probe_tool_name"
     return None
@@ -411,6 +623,12 @@ def finalize(item, slice_name, source, uid):
 
 def build(args):
     t0 = time.time()
+    hint_mode = getattr(args, "coding_hint_mode", "solution")
+    mbpp_id_denylist = bool(getattr(args, "mbpp_id_denylist", 1))
+    mbpp_denylist = load_mbpp_denylist(offline=args.offline) if mbpp_id_denylist else None
+    if mbpp_denylist is not None:
+        log(f"[leak] MBPP held-out denylist: {len(mbpp_denylist['task_ids'])} task_ids, "
+            f"{len(mbpp_denylist['prompt_hashes'])} prompt hashes")
     texts, heldout_counts = load_heldout_texts(args.offline)
     strict, sec4 = build_indices(texts)
     log(f"[leak] held-out texts={len(texts)} {dict(heldout_counts)} | strict 8-gram hashes={len(strict)} "
@@ -426,7 +644,10 @@ def build(args):
     stats = {"per_source": {}, "drops": Counter(), "targets": targets}
 
     def admit(item, raw, slice_name, source, uid):
-        reason = leak_reason(item, raw, strict, sec4)
+        reason = leak_reason(
+            item, raw, strict, sec4, source=source, mbpp_denylist=mbpp_denylist,
+            mbpp_id_denylist=mbpp_id_denylist,
+        )
         if reason:
             stats["drops"][reason] += 1
             return False
@@ -452,7 +673,10 @@ def build(args):
             if kept >= quota:
                 break
             try:
-                item = CONVERTERS[name](name, r)
+                if name in ("mbpp_train", "mbpp_validation"):
+                    item = conv_mbpp(name, r, hint_mode=hint_mode)
+                else:
+                    item = CONVERTERS[name](name, r)
             except Exception:
                 item = None
             if not item:
@@ -512,6 +736,10 @@ def build(args):
             "deny_datasets": sorted(FORBIDDEN_DATASETS),
             "forbidden_splits": sorted("/".join(x) for x in FORBIDDEN_SPLITS),
             "probe_tool_names": sorted(PROBE_TOOL_NAMES),
+            "mbpp_id_denylist": mbpp_id_denylist,
+            "mbpp_denylist_task_ids": len(mbpp_denylist["task_ids"]) if mbpp_denylist else 0,
+            "mbpp_denylist_prompt_hashes": len(mbpp_denylist["prompt_hashes"]) if mbpp_denylist else 0,
+            "coding_hint_mode": hint_mode,
             "dropped": dict(stats["drops"]),
         },
         "elapsed_s": round(time.time() - t0, 1),
@@ -562,6 +790,40 @@ def dry_run():
     assert h and h["system"] and h["expected_calls"][0]["name"] == "open_garage_door"
     e = easy_items("", 8, 1)
     assert len(e) == 8 and all(x["hint"].startswith("Correct answer") for x in e)
+
+    # MBPP exact ID/prompt-hash denylist: keeps disjoint IDs despite shared 8-grams,
+    # drops heldout IDs/exact prompts, and leaves non-MBPP strict 8-gram filtering intact.
+    row_train = {
+        "task_id": 601,
+        "text": "Given a list of integers sort it efficiently.",
+        "code": "def sort_vals(lst):\n    return sorted(lst)\n",
+        "test_list": ["assert sort_vals([3, 1]) == [1, 3]", "assert sort_vals([2, 1]) == [1, 2]",
+                      "assert sort_vals([]) == []"],
+        "test_setup_code": "",
+    }
+    row_held = {"task_id": 11, "text": "Some held-out sanitized prompt."}
+    deny = build_mbpp_denylist_from_rows([row_held])
+    held_probe = "Given a list of integers sort it efficiently. assert sort_vals([3, 1]) == [1, 3]"
+    strict_mbpp, sec4_mbpp = build_indices([held_probe])
+    item_mbpp = conv_mbpp("mbpp_train", row_train)
+    assert is_leaked(item_mbpp["raw_prompt"], strict_mbpp)
+    assert leak_reason(item_mbpp, row_train, strict_mbpp, sec4_mbpp) == "heldout_ngram_strict"
+    assert leak_reason(item_mbpp, row_train, strict_mbpp, sec4_mbpp, source=MBPP_DATASET,
+                       mbpp_denylist=deny, mbpp_id_denylist=True) is None
+    row_id_leak = dict(row_train, task_id=11)
+    assert leak_reason(item_mbpp, row_id_leak, strict_mbpp, sec4_mbpp, source=MBPP_DATASET,
+                       mbpp_denylist=deny, mbpp_id_denylist=True) == "heldout_mbpp_task_id"
+    row_exact_leak = dict(row_train, task_id=602, text="  some   held-out sanitized prompt. ")
+    assert leak_reason(item_mbpp, row_exact_leak, strict_mbpp, sec4_mbpp, source=MBPP_DATASET,
+                       mbpp_denylist=deny, mbpp_id_denylist=True) == "heldout_mbpp_exact"
+    assert leak_reason(item_mbpp, row_train, strict_mbpp, sec4_mbpp, source="KodCode/KodCode-V1") == "heldout_ngram_strict"
+
+    # PS-OPSD structure hint mode: signature/arity/return type/edges/2 tests, no body code.
+    item_struct = conv_mbpp("mbpp_train", row_train, hint_mode="structure")
+    assert item_struct and "sort_vals" in item_struct["hint"]
+    assert "arity:" in item_struct["hint"] and "Return type: list" in item_struct["hint"]
+    assert "Edge cases:" in item_struct["hint"] and "sort_vals([3, 1])" in item_struct["hint"]
+    assert "sort_vals([2, 1])" in item_struct["hint"] and "return sorted(lst)" not in item_struct["hint"]
     try:
         fetch_source(("x", "juletxara/mgsm", "de", "train", 8, "de", 1.0), 1, 0, {})
         raise AssertionError("MGSM must be denied")
@@ -571,7 +833,7 @@ def dry_run():
     log("DRY-RUN OK")
 
 
-def main():
+def build_parser():
     ap = argparse.ArgumentParser(description="Build the C3 Tier-2 privileged-context prompt set.")
     ap.add_argument("--out", default=OUT)
     ap.add_argument("--total", type=int, default=2000)
@@ -581,9 +843,21 @@ def main():
     ap.add_argument("--replay-jsonl", default=os.path.join(_HERE, "tier1_v2_safe_mix.jsonl"))
     ap.add_argument("--easy-jsonl", default=os.path.join(_HERE, "easy_anchor_shard.jsonl"))
     ap.add_argument("--offline", action="store_true", help="only use --source-cache (no network)")
+    ap.add_argument("--mbpp-id-denylist", type=int, choices=(0, 1), default=1,
+                    help="Filter MBPP train/val by exact held-out sanitized/test task_id + "
+                         "normalized prompt hash instead of broad 8-gram boilerplate "
+                         "(default 1; 0 = legacy strict 8-gram filter)")
+    ap.add_argument("--coding-hint-mode", choices=["solution", "structure"], default="solution",
+                    help="MBPP privileged hint style: full reference solution (default) or "
+                         "PS-OPSD structure (signature/arity, return type, edge cases, 2 shown "
+                         "tests; never pastes solution code)")
     ap.add_argument("--hf-upload", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
     if args.dry_run:
         dry_run()
         return

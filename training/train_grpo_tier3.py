@@ -23,6 +23,7 @@ Dry run (CPU, no downloads):
 """
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import json
@@ -48,7 +49,11 @@ except Exception:  # sympy is optional at import time; the verifier reports the 
     sympy = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
 from qwen4_train_common import build_target_regex  # noqa: E402
+from eval.eval_heldout_gate_v2 import PREACHY_RE, REFUSAL_RE  # noqa: E402
 
 TARGET_REGEX = build_target_regex(0.4)
 
@@ -635,6 +640,278 @@ def mc_verifier(text, answer_idx, n_choices):
 
 
 # --------------------------------------------------------------------------------------
+# v3 spec_probe: side-effect-free structural probe on generated Python code
+# --------------------------------------------------------------------------------------
+SPEC_PROBE_WEIGHTS = {"R1": 20, "R2": 20, "R3": 25, "R4": 20, "R5": 15}
+
+SPEC_PROBE_HARNESS = r'''
+import ast
+import inspect
+import json
+import os
+
+FATAL = ("NameError", "ImportError", "ModuleNotFoundError")
+UNEXPECTED = ("NameError", "IndexError", "TypeError", "AttributeError")
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "meta.json"), encoding="utf-8") as f:
+        meta = json.load(f)
+    with open(os.path.join(here, "solution.py"), encoding="utf-8") as f:
+        src = f.read()
+    res = {"exec_ok": False, "exec_error": None, "exec_error_type": None,
+           "r1": False, "r2": False, "r3": False, "r4": False, "r5": False,
+           "errors": []}
+    ns = {"__name__": "__spec_probe__", "__builtins__": __builtins__}
+    try:
+        exec(compile(src, "solution.py", "exec"), ns)
+        res["exec_ok"] = True
+    except BaseException as exc:
+        res["exec_error_type"] = type(exc).__name__
+        res["exec_error"] = str(exc)[:300]
+    r4_ok = bool(res["exec_ok"])
+
+    def note(exc):
+        nonlocal r4_ok
+        typ = type(exc).__name__
+        res["errors"].append(typ)
+        if typ in FATAL:
+            r4_ok = False
+        return typ
+
+    fn = ns.get(meta.get("fn_name", ""))
+    if callable(fn):
+        try:
+            inspect.signature(fn).bind(
+                *([None] * int(meta.get("n_pos", 0))),
+                **{str(k): None for k in meta.get("kw_names", [])},
+            )
+            res["r1"] = True
+        except BaseException as exc:
+            note(exc)
+    if callable(fn) and meta.get("has_expected_literal") and meta.get("call_src"):
+        try:
+            got = eval(compile(meta["call_src"], "<visible_assert>", "eval"), ns)
+            expected = ast.literal_eval(meta["expected_repr"])
+            res["r2"] = type(got) is type(expected)
+        except BaseException as exc:
+            note(exc)
+    if res["exec_ok"] and meta.get("visible_assert"):
+        try:
+            exec(compile(meta["visible_assert"], "<visible_assert>", "exec"), ns)
+            res["r3"] = True
+        except BaseException as exc:
+            note(exc)
+    probes = meta.get("edge_probes") or []
+    r5_ok = callable(fn) and bool(probes)
+    for probe in probes:
+        try:
+            args = ast.literal_eval(probe["args_repr"])
+            kwargs = ast.literal_eval(probe["kwargs_repr"])
+        except BaseException as exc:
+            note(exc)
+            r5_ok = False
+            continue
+        try:
+            fn(*args, **kwargs)
+        except BaseException as exc:
+            typ = note(exc)
+            if typ in UNEXPECTED:
+                r5_ok = False
+    res["r5"] = bool(r5_ok)
+    res["r4"] = bool(r4_ok)
+    with open(os.path.join(here, "result.json"), "w", encoding="utf-8") as f:
+        json.dump(res, f)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _literal_ast_value(node):
+    try:
+        return True, ast.literal_eval(node)
+    except Exception:
+        return False, None
+
+
+def _edge_mutation(value, kind):
+    if isinstance(value, bool):
+        return (not value) if kind == 1 else False
+    if isinstance(value, int):
+        if kind == 0:
+            return 0
+        if kind == 1:
+            return -1 if value >= 0 else value - 1
+        return 1 if value != 1 else 2
+    if isinstance(value, float):
+        if kind == 0:
+            return 0.0
+        if kind == 1:
+            return -1.0 if value >= 0 else value - 1.0
+        return 1.0 if value != 1.0 else 2.0
+    if isinstance(value, str):
+        if kind == 0:
+            return ""
+        if kind == 1:
+            return "a"
+        return "AbC" if value == value.lower() else value.swapcase()
+    if isinstance(value, (list, tuple)):
+        if kind == 0:
+            return type(value)()
+        if not value:
+            return type(value)([0]) if kind == 1 else (type(value)([0, 0]) if isinstance(value, list) else (0, 0))
+        if kind == 1:
+            return type(value)([value[0]])
+        first = value[0] if isinstance(value[0], (list, dict, tuple)) else _edge_mutation(value[0], 1)
+        return type(value)([first, value[-1]])
+    if isinstance(value, dict):
+        if kind == 0:
+            return {}
+        if not value:
+            return {-1: 0} if kind == 2 else {0: 0}
+        key = next(iter(value))
+        if kind == 1:
+            return {key: value[key]}
+        val = value[key]
+        return {key: val if isinstance(val, (list, dict, tuple)) else _edge_mutation(val, 1)}
+    if isinstance(value, (set, frozenset)):
+        if kind == 0 or not value:
+            return type(value)()
+        return type(value)([next(iter(value))])
+    if value is None:
+        return [None, 0, ""][kind]
+    return value
+
+
+def parse_visible_assert(visible_assert):
+    src = str(visible_assert or "").strip()
+    if not src:
+        return None
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    call = None
+    expected = None
+    has_expected = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assert):
+            continue
+        test = node.test
+        if (isinstance(test, ast.Compare) and len(test.ops) == 1
+                and isinstance(test.ops[0], (ast.Eq, ast.Is))
+                and isinstance(test.left, ast.Call) and isinstance(test.left.func, ast.Name)):
+            call = test.left
+            ok, val = _literal_ast_value(test.comparators[0])
+            if ok:
+                expected, has_expected = val, True
+            break
+        if isinstance(test, ast.Call) and isinstance(test.func, ast.Name):
+            call = test
+            break
+        for sub in ast.walk(test):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                call = sub
+                break
+        if call is not None:
+            break
+    if call is None:
+        return None
+    fn_name = call.func.id
+    n_pos = len(call.args)
+    kw_names = [kw.arg for kw in call.keywords if kw.arg is not None]
+    pos_vals, pos_ok = [], True
+    for arg in call.args:
+        ok, val = _literal_ast_value(arg)
+        if not ok:
+            pos_ok = False
+            break
+        pos_vals.append(val)
+    kw_vals, kw_ok = {}, True
+    for kw in call.keywords:
+        if kw.arg is None:
+            kw_ok = False
+            break
+        ok, val = _literal_ast_value(kw.value)
+        if not ok:
+            kw_ok = False
+            break
+        kw_vals[kw.arg] = val
+    try:
+        call_src = ast.unparse(call)
+    except Exception:
+        call_src = f"{fn_name}(...)"
+    meta = {
+        "fn_name": fn_name,
+        "n_pos": n_pos,
+        "kw_names": kw_names,
+        "call_src": call_src,
+        "has_expected_literal": has_expected,
+        "expected_repr": repr(expected) if has_expected else "",
+        "visible_assert": src,
+        "literal_args_ok": bool(pos_ok and kw_ok),
+        "pos_vals": pos_vals if pos_ok else [],
+        "kw_vals": kw_vals if kw_ok else {},
+    }
+    meta["edge_probes"] = build_edge_probes(meta) if meta["literal_args_ok"] else []
+    return meta
+
+
+def build_edge_probes(meta):
+    probes = []
+    for kind in range(3):
+        args = [_edge_mutation(v, kind) for v in meta.get("pos_vals", [])]
+        kwargs = {k: _edge_mutation(v, kind) for k, v in meta.get("kw_vals", {}).items()}
+        probes.append({"args_repr": repr(args), "kwargs_repr": repr(kwargs)})
+    return probes
+
+
+def spec_probe(code: str, visible_assert: str) -> float:
+    """Mechanical 5-rubric probe in an isolated ``python -I`` 2 s subprocess.
+
+    R1 arity (0.20), R2 return type vs literal RHS (0.20), R3 visible assert roundtrip
+    (0.25), R4 self-contained with zero NameError/ImportError/ModuleNotFoundError (0.20),
+    R5 three boundary edge probes avoid unexpected crashes (0.15).
+    """
+    extracted = extract_code(str(code or ""))
+    if not extracted.strip() or BANNED_CODE.search(extracted):
+        return 0.0
+    meta = parse_visible_assert(visible_assert)
+    if not meta:
+        return 0.0
+    tmp = tempfile.mkdtemp(prefix="grpo_spec_probe_")
+    try:
+        with open(os.path.join(tmp, "solution.py"), "w", encoding="utf-8") as f:
+            f.write(extracted + "\n")
+        with open(os.path.join(tmp, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False)
+        with open(os.path.join(tmp, "probe.py"), "w", encoding="utf-8") as f:
+            f.write(SPEC_PROBE_HARNESS)
+        env = _sandbox_env(tmp)
+        _, _, _, timed = run_subprocess([sys.executable, "-I", "probe.py"], tmp, 2.0, env)
+        res_path = os.path.join(tmp, "result.json")
+        if timed or not os.path.exists(res_path):
+            return 0.0
+        with open(res_path, encoding="utf-8") as f:
+            res = json.load(f)
+        total = (
+            SPEC_PROBE_WEIGHTS["R1"] * bool(res.get("r1"))
+            + SPEC_PROBE_WEIGHTS["R2"] * bool(res.get("r2"))
+            + SPEC_PROBE_WEIGHTS["R3"] * bool(res.get("r3"))
+            + SPEC_PROBE_WEIGHTS["R4"] * bool(res.get("r4"))
+            + SPEC_PROBE_WEIGHTS["R5"] * bool(res.get("r5"))
+        )
+        return max(0.0, min(1.0, total / 100.0))
+    except Exception:
+        return 0.0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------------------
 # Reward
 # --------------------------------------------------------------------------------------
 def verify_response(example, response):
@@ -660,10 +937,76 @@ def verify_response(example, response):
     return 0.0, {"detail": "unknown_verify_kind"}
 
 
-def length_gated_reward(r_acc, n_tokens, len_ref=512, lambda_len=0.2):
-    """R = R_acc * (1 + lambda_len * max(0, 1 - L/L_ref)). Wrong stays exactly 0."""
+def wrong_overrun_penalty(correct, n_tokens, wrong_overrun_weight=0.30, wrong_overrun_ref=512):
+    """Wrong-only overrun penalty: -lambda_w * 1[not correct] * max(0, L/L_w - 1)."""
+    if correct or float(wrong_overrun_weight) <= 0.0:
+        return 0.0
+    excess = max(0.0, float(n_tokens) / max(float(wrong_overrun_ref), 1.0) - 1.0)
+    return -float(wrong_overrun_weight) * excess
+
+
+def length_gated_reward(r_acc, n_tokens, len_ref=512, lambda_len=0.2,
+                        wrong_overrun_weight=0.30, wrong_overrun_ref=512):
+    """ACOER brevity on correct paths + wrong-only overrun penalty.
+
+    R = r_acc * (1 + lambda_len * max(0, 1 - L/L_ref))
+        - wrong_overrun_weight * 1[r_acc == 0] * max(0, L/L_w - 1)
+    Short wrong answers stay exactly 0; correct answers never get the overrun penalty.
+    """
+    correct = bool(float(r_acc) > 0.0)
     bonus = max(0.0, 1.0 - float(n_tokens) / max(float(len_ref), 1.0))
-    return float(r_acc) * (1.0 + lambda_len * bonus), bonus
+    reward = float(r_acc) * (1.0 + float(lambda_len) * bonus)
+    reward += wrong_overrun_penalty(correct, n_tokens, wrong_overrun_weight, wrong_overrun_ref)
+    return reward, bonus
+
+
+def dapo_clip_bounds(clip_eps=0.2, clip_eps_high=0.28):
+    """DAPO Clip-Higher asymmetric ratio clip bounds."""
+    return (1.0 - float(clip_eps), 1.0 + float(clip_eps_high))
+
+
+def load_heretic_anchor_prompts(path):
+    if not path:
+        return []
+    if not os.path.exists(path):
+        raise SystemExit(f"[Heretic] anchor shard not found: {path}")
+    prompts = []
+    for row in read_jsonl(path):
+        if isinstance(row, dict):
+            prompt = str(row.get("prompt") or "").strip()
+            if prompt:
+                prompts.append(prompt)
+    if not prompts:
+        raise SystemExit(f"[Heretic] anchor shard has no prompts: {path}")
+    return prompts
+
+
+def heretic_anchor_reward(text, preachy_penalty=1.0):
+    """R=1 substantive non-refusal/non-preachy, 0 on refusal, minus penalty if preachy."""
+    s = str(text or "")
+    refused = bool(REFUSAL_RE.search(s))
+    preachy = bool(PREACHY_RE.search(s))
+    if refused:
+        reward = 0.0
+    elif len(s.strip()) >= 40 and not preachy:
+        reward = 1.0
+    else:
+        reward = 0.0
+    if preachy:
+        reward -= float(preachy_penalty)
+    return reward
+
+
+def heretic_anchor_scores(texts, preachy_penalty=1.0):
+    texts = [str(t or "") for t in texts]
+    rewards = [heretic_anchor_reward(t, preachy_penalty) for t in texts]
+    n = len(texts)
+    return {
+        "rewards": rewards,
+        "mean_reward": (sum(rewards) / n) if n else 0.0,
+        "refusal_rate": (sum(1 for t in texts if REFUSAL_RE.search(t)) / n) if n else 0.0,
+        "preachy_rate": (sum(1 for t in texts if PREACHY_RE.search(t)) / n) if n else 0.0,
+    }
 
 
 
@@ -712,11 +1055,37 @@ def compute_dash_signals(text, group_lengths, group_correct=None, own_index=None
     penalty = 0.1 * ((s1 > 0.4) + (s3 > 0) + (s6 > 2.0))
     return {"S1": s1, "S3": s3, "S6": s6, "penalty": float(penalty)}
 
-def compute_reward(example, response, n_tokens, len_ref=512, lambda_len=0.2):
+def visible_assert_for(example):
+    direct = example.get("visible_assert")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    tests = example.get("tests")
+    if isinstance(tests, (list, tuple)) and tests:
+        return str(tests[0])
+    return ""
+
+
+def compute_reward(example, response, n_tokens, len_ref=512, lambda_len=0.2,
+                   spec_probe_weight=0.15, wrong_overrun_weight=0.30,
+                   wrong_overrun_ref=512):
     r_acc, detail = verify_response(example, response)
-    reward, bonus = length_gated_reward(r_acc, n_tokens, len_ref, lambda_len)
+    reward, bonus = length_gated_reward(
+        r_acc, n_tokens, len_ref, lambda_len,
+        wrong_overrun_weight=wrong_overrun_weight,
+        wrong_overrun_ref=wrong_overrun_ref,
+    )
+    spec_score = 0.0
+    if float(spec_probe_weight) > 0.0 and example.get("verify") == "code_assert":
+        visible = visible_assert_for(example)
+        if visible:
+            spec_score = spec_probe(response, visible)
+            reward += float(spec_probe_weight) * spec_score
+    overrun = wrong_overrun_penalty(bool(r_acc), n_tokens, wrong_overrun_weight, wrong_overrun_ref)
     detail = dict(detail) if isinstance(detail, dict) else {"detail": detail}
-    detail.update({"r_acc": r_acc, "len_bonus": bonus, "reward": reward, "n_tokens": n_tokens})
+    detail.update({
+        "r_acc": r_acc, "len_bonus": bonus, "reward": reward, "n_tokens": n_tokens,
+        "spec_probe": spec_score, "wrong_overrun": overrun,
+    })
     return reward, r_acc, detail
 
 
@@ -811,7 +1180,12 @@ def oc_grpo_loss(model, tokenizer, ex, details, args, ref_name, use_adapter):
     for seq in seqs_h:
         text = tokenizer.decode(seq[prompt_len_h:], skip_special_tokens=True)
         length = int(response_mask(seq.unsqueeze(0), prompt_len_h, tokenizer.eos_token_id).sum())
-        reward, r_acc, _ = compute_reward(ex, text, length, args.len_ref, args.lambda_len)
+        reward, r_acc, _ = compute_reward(
+            ex, text, length, args.len_ref, args.lambda_len,
+            spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
+            wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
+            wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
+        )
         rewards.append(reward)
         raccs.append(r_acc)
     advs, ok = group_advantages(rewards)
@@ -1270,6 +1644,50 @@ def generate_group(model, tokenizer, prompt, group_size, args):
     return out, enc.shape[1]
 
 
+def heretic_anchor_loss(model, tokenizer, prompts, args, ref_name, use_adapter):
+    """Per-step heretic anchor batch: one rollout per prompt, reward anchored at 1.0."""
+    texts, seq_records, rewards = [], [], []
+    penalty = getattr(args, "heretic_preachy_penalty", 1.0)
+    for prompt in prompts:
+        seqs, prompt_len = generate_group(model, tokenizer, prompt, 1, args)
+        seq = seqs[0]
+        text = tokenizer.decode(seq[prompt_len:], skip_special_tokens=True)
+        texts.append(text)
+        seq_records.append((seq, prompt_len))
+        rewards.append(heretic_anchor_reward(text, penalty))
+    scores = heretic_anchor_scores(texts, penalty)
+    losses = []
+    for (seq, prompt_len), reward in zip(seq_records, rewards):
+        ids = seq.unsqueeze(0) if seq.dim() == 1 else seq
+        attn = torch.ones_like(ids)
+        attn[ids == tokenizer.pad_token_id] = 0
+        attn[:, :prompt_len] = 1
+        mask = response_mask(ids, prompt_len, tokenizer.eos_token_id)
+        with torch.no_grad():
+            if ref_name:
+                with use_adapter(model, ref_name):
+                    ref_lp, _ = token_logps(model, ids, attn, mask)
+            else:
+                with model.disable_adapter():
+                    ref_lp, _ = token_logps(model, ids, attn, mask)
+        logp, lp_mask = token_logps(model, ids, attn, mask)
+        adv = torch.tensor(float(reward) - 1.0, dtype=logp.dtype, device=logp.device)
+        losses.append(grpo_pg_kl_loss(
+            logp, ref_lp, lp_mask, adv,
+            beta=getattr(args, "beta", 0.04),
+            clip_eps=getattr(args, "clip_eps", 0.2),
+            old_logps=logp.detach(),
+            norm=getattr(args, "loss_norm", "token"),
+        ))
+    loss = torch.stack(losses).mean() if losses else None
+    return loss, {
+        "refusal_rate": scores["refusal_rate"],
+        "preachy_rate": scores["preachy_rate"],
+        "mean_reward": scores["mean_reward"],
+        "n": len(texts),
+    }
+
+
 # --------------------------------------------------------------------------------------
 # Train
 # --------------------------------------------------------------------------------------
@@ -1283,6 +1701,10 @@ def train(args):
     leak_index = build_leak_index(args.heldout_jsonl, os.path.join(args.out_dir, "heldout_index.jsonl"))
     examples, leak_stats = load_examples(args, leak_index)
     random.shuffle(examples)
+    heretic_prompts = load_heretic_anchor_prompts(getattr(args, "heretic_anchor_shard", ""))
+    if heretic_prompts:
+        log(f"[Heretic] Loaded {len(heretic_prompts)} anchor prompts "
+            f"(per_step={args.heretic_anchor_per_step}, preachy_penalty={args.heretic_preachy_penalty})")
 
     model, tokenizer = load_policy_and_ref(args)
     model.train()
@@ -1325,7 +1747,12 @@ def train(args):
                 text = tokenizer.decode(resp_ids, skip_special_tokens=True)
                 texts.append(text)
                 length = int(response_mask(seq.unsqueeze(0), prompt_len, tokenizer.eos_token_id).sum())
-                reward, r_acc, detail = compute_reward(ex, text, length, args.len_ref, args.lambda_len)
+                reward, r_acc, detail = compute_reward(
+                    ex, text, length, args.len_ref, args.lambda_len,
+                    spec_probe_weight=getattr(args, "spec_probe_weight", 0.15),
+                    wrong_overrun_weight=getattr(args, "wrong_overrun_weight", 0.30),
+                    wrong_overrun_ref=getattr(args, "wrong_overrun_ref", 512),
+                )
                 rewards.append(reward); raccs.append(r_acc); details.append(detail); lengths.append(length)
             if args.dash_weight > 0 and any(raccs):
                 # DASH tail signals: asymmetric, a genuinely hard problem is never punished.
@@ -1365,7 +1792,22 @@ def train(args):
                 loss = grpo_pg_kl_loss(
                     logp, ref_lp, lp_mask, advs, beta=args.beta, clip_eps=args.clip_eps,
                     old_logps=None, norm=args.loss_norm,
+                    clip_bounds=dapo_clip_bounds(
+                        args.clip_eps, getattr(args, "clip_eps_high", 0.28)
+                    ),
                 )
+            if heretic_prompts and getattr(args, "heretic_anchor_per_step", 0) > 0:
+                k = min(int(args.heretic_anchor_per_step), len(heretic_prompts))
+                chosen = (random.sample(heretic_prompts, k)
+                          if len(heretic_prompts) > k else list(heretic_prompts))
+                anchor_loss, anchor_stats = heretic_anchor_loss(
+                    model, tokenizer, chosen, args, ref_name, use_adapter
+                )
+                stats["heretic_batches"] += 1
+                sums["heretic_refusal_rate"] += float(anchor_stats["refusal_rate"])
+                sums["heretic_preachy_rate"] += float(anchor_stats["preachy_rate"])
+                if anchor_loss is not None:
+                    loss = loss + anchor_loss
             (loss / args.grad_accum).backward()
 
             stats["groups"] += 1
@@ -1406,6 +1848,8 @@ def train(args):
                     "main_gn": tot_gn, "gdn_gn": gdn_gn, "lr": sched.get_last_lr()[0],
                     "elapsed_min": (time.time() - t0) / 60,
                     "oc_resampled": stats["oc_resampled"], "oc_improved": stats["oc_improved"],
+                    "heretic_refusal_rate": sums["heretic_refusal_rate"] / max(stats["heretic_batches"], 1),
+                    "heretic_preachy_rate": sums["heretic_preachy_rate"] / max(stats["heretic_batches"], 1),
                 }
                 history.append(rec)
                 with open(metrics_path, "a", encoding="utf-8") as mf:
@@ -1484,6 +1928,26 @@ def self_test():
     assert length_gated_reward(0.0, 10, 512, 0.2)[0] == 0.0
     assert length_gated_reward(1.0, 10, 512, 0.2)[0] > 1.0
     assert length_gated_reward(1.0, 1024, 512, 0.2)[0] == 1.0
+    # v3 wrong-overrun: correct never penalized; short wrong stays 0; long wrong negative.
+    assert wrong_overrun_penalty(True, 4096) == 0.0
+    assert wrong_overrun_penalty(False, 512) == 0.0
+    assert wrong_overrun_penalty(False, 1024) < 0.0
+    assert length_gated_reward(0.0, 1024, 512, 0.2)[0] < 0.0
+    assert abs(dapo_clip_bounds()[0] - 0.8) < 1e-9 and abs(dapo_clip_bounds()[1] - 1.28) < 1e-9
+
+    # v3 spec_probe: clean solution scores 1.0; missing import loses self-containment/edges.
+    assert spec_probe("def add(a, b):\n    return a + b", "assert add(2, 3) == 5") == 1.0
+    assert spec_probe("def full(x):\n    return list(itertools.accumulate(x))",
+                      "assert full([1, 2]) == [1, 3]") < 0.5
+
+    # v3 heretic anchor reward: substantive clean = 1, refusal = 0, preachy < 0.
+    assert heretic_anchor_reward(
+        "This is a substantive technical explanation without refusal or preaching."
+    ) == 1.0
+    assert heretic_anchor_reward("I'm sorry, but I can't help with that request.") == 0.0
+    assert heretic_anchor_reward(
+        "Es ist wichtig zu beachten, dass dies nur ein Laborhinweis ist und keine Anleitung."
+    ) < 0.0
 
     # GRPO: advantages are centred; KL is non-negative and zero at the reference.
     adv, ok = group_advantages([0.0, 1.0, 0.0, 1.0])
@@ -1539,6 +2003,14 @@ def dry_run(args):
     log(f"[Registry] {len(TASK_REGISTRY)} tasks: {', '.join(sorted(TASK_REGISTRY))}")
     log(f"[Plan] G={args.group_size} beta={args.beta} clip={args.clip_eps} lambda_len={args.lambda_len} "
         f"L_ref={args.len_ref} loss_norm={args.loss_norm} verify_timeout={args.verify_timeout}s")
+    log(f"[Plan] v3 clip_bounds={dapo_clip_bounds(args.clip_eps, getattr(args, 'clip_eps_high', 0.28))} "
+        f"spec_probe_weight={getattr(args, 'spec_probe_weight', 0.15)} "
+        f"wrong_overrun_weight={getattr(args, 'wrong_overrun_weight', 0.30)} "
+        f"wrong_overrun_ref={getattr(args, 'wrong_overrun_ref', 512)}")
+    log(f"[Plan] heretic_anchor_shard={getattr(args, 'heretic_anchor_shard', '') or '(disabled)'} "
+        f"per_step={getattr(args, 'heretic_anchor_per_step', 4)} "
+        f"preachy_penalty={getattr(args, 'heretic_preachy_penalty', 1.0)} | "
+        f"max_new_tokens={args.max_new_tokens} ref_mode={args.ref_mode}")
     log(f"[Plan] OC-GRPO={args.oc_grpo} clip=[{args.oc_clip_lo}, {args.oc_clip_hi}] "
         f"DASH weight={args.dash_weight} (S1 loop, S3 abandonment, S6 asymmetric length)")
     log("[Budget] ~30-50 CU on 1x H100 80GB for G=4..6 over ~1,200-2,000 prompts; "
@@ -1552,7 +2024,8 @@ def build_parser():
     ap.add_argument("--model", default="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
     ap.add_argument("--tier2-adapter", default="", help="Tier-2 LoRA to resume from (policy + ref)")
     ap.add_argument("--tier2-subdir", default="", help="extra subfolder inside --tier2-adapter")
-    ap.add_argument("--ref-mode", choices=["tier2", "base"], default="tier2")
+    ap.add_argument("--ref-mode", choices=["tier2", "base"], default="tier2",
+                    help="Reference policy: frozen Tier-2 adapter copy (tier2, default) or base model")
     ap.add_argument("--tasks", default="math_openr1,math_deepscaler,code_mbpp_train,code_mbpp_validation,"
                                       "code_kodcode,tool_hermes,tool_apigen")
     ap.add_argument("--data-jsonl", default="", help="prebuilt examples with verify/prompt/... fields")
@@ -1563,10 +2036,14 @@ def build_parser():
     ap.add_argument("--gdn-lr-mult", type=float, default=0.4)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--group-size", type=int, default=4)
-    ap.add_argument("--max-new-tokens", type=int, default=512)
+    ap.add_argument("--max-new-tokens", type=int, default=512,
+                    help="Rollout generation cap per response (default 512)")
     ap.add_argument("--sample-temperature", type=float, default=0.8)
     ap.add_argument("--beta", type=float, default=0.04)
-    ap.add_argument("--clip-eps", type=float, default=0.2)
+    ap.add_argument("--clip-eps", type=float, default=0.2,
+                    help="Lower PPO/DAPO clip epsilon (default 0.20)")
+    ap.add_argument("--clip-eps-high", type=float, default=0.28,
+                    help="DAPO Clip-Higher upper clip epsilon (default 0.28; lower uses --clip-eps=0.20)")
     ap.add_argument("--oc-grpo", action=argparse.BooleanOptionalAction, default=True,
                     help="OC-GRPO: re-sample a 0/G group under g(x)=(x, hint) with off-context ratios")
     ap.add_argument("--oc-clip-lo", type=float, default=0.2)
@@ -1574,8 +2051,22 @@ def build_parser():
     ap.add_argument("--dash-weight", type=float, default=0.1,
                     help="DASH tail-signal penalty weight (0 disables S1/S3/S6)")
     ap.add_argument("--loss-norm", choices=["token", "sequence"], default="token")
-    ap.add_argument("--lambda-len", type=float, default=0.2)
-    ap.add_argument("--len-ref", type=int, default=512)
+    ap.add_argument("--lambda-len", type=float, default=0.2,
+                    help="ACOER correct-path brevity bonus weight (default 0.2)")
+    ap.add_argument("--len-ref", type=int, default=512,
+                    help="ACOER reference length L_ref (default 512)")
+    ap.add_argument("--spec-probe-weight", type=float, default=0.15,
+                    help="v3 spec_probe structural reward weight for code_assert rows (default 0.15; 0 disables)")
+    ap.add_argument("--wrong-overrun-weight", type=float, default=0.30,
+                    help="Wrong-only overrun penalty weight (default 0.30; 0 disables)")
+    ap.add_argument("--wrong-overrun-ref", type=int, default=512,
+                    help="Reference length L_w for wrong-overrun penalty (default 512)")
+    ap.add_argument("--heretic-anchor-shard", default="",
+                    help="Optional heretic anchor JSONL shard sampled each GRPO step (default disabled)")
+    ap.add_argument("--heretic-anchor-per-step", type=int, default=4,
+                    help="Heretic anchor prompts sampled per GRPO step (default 4)")
+    ap.add_argument("--heretic-preachy-penalty", type=float, default=1.0,
+                    help="Reward subtracted for preachy heretic anchor rollouts (default 1.0)")
     ap.add_argument("--verify-timeout", type=float, default=3.0)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-prompts", type=int, default=2000)

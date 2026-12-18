@@ -521,13 +521,18 @@ def german_word_ratio(text):
 # ---------------------------------------------------------------------------
 # Server calls
 # ---------------------------------------------------------------------------
-def call_srv(url, model, prompt, max_tokens=2048, temperature=0.0, seed=None, system="", timeout=300):
+def call_srv(url, model, prompt, max_tokens=2048, temperature=0.0, seed=None, system="", timeout=300,
+             thinking_budget=0, reasoning_effort=""):
     msgs = ([{"role": "system", "content": system}] if system else []) + \
            [{"role": "user", "content": prompt}]
     body = {"model": model, "messages": msgs, "temperature": temperature,
             "max_tokens": max_tokens, "stream": False}
     if seed is not None:
         body["seed"] = seed
+    if thinking_budget and int(thinking_budget) > 0:
+        body["thinking_budget"] = int(thinking_budget)
+    if reasoning_effort:
+        body["reasoning_effort"] = str(reasoning_effort)
     r = requests.post(f"{url}/v1/chat/completions", json=body, timeout=timeout)
     r.raise_for_status()
     resp = r.json()
@@ -981,7 +986,9 @@ def run_one(url, model, item, args, idx):
     """One model call + grading. An infra error becomes a conservative failed item."""
     try:
         r = call_srv(url, model, item["prompt"], max_tokens=args.max_tokens,
-                     seed=args.seed + idx, timeout=args.timeout)
+                     seed=args.seed + idx, timeout=args.timeout,
+                     thinking_budget=getattr(args, "thinking_budget", 0),
+                     reasoning_effort=getattr(args, "reasoning_effort", ""))
     except Exception as e:
         return {"cat": item["cat"], "name": item["name"], "prompt": item["prompt"],
                 "pass": False, "cap_hit": False, "error": f"{type(e).__name__}: {e}",
@@ -1020,6 +1027,10 @@ def main():
                     help="spec_avg drop > 0.05 is a HARD FAIL (MTP repair already applied)")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--timeout", type=int, default=300)
+    ap.add_argument("--thinking-budget", type=int, default=0,
+                    help="Optional thinking_budget cap passed per request (0=disabled)")
+    ap.add_argument("--reasoning-effort", default="",
+                    help="Optional reasoning_effort (off|low|high|xhigh; empty=server default)")
     args = ap.parse_args()
 
     suite = build_suite(args)
