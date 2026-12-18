@@ -198,6 +198,72 @@ def _make_pair(
     }
 
 
+def _fetch_hf_rest(repo: str, config: str | None = None, split: str = "train", limit: int = 800) -> list[dict[str, Any]]:
+    """Zero-dependency HuggingFace datasets-server REST fetcher with auto split discovery + local cache."""
+    import urllib.parse
+    import urllib.request
+
+    cache_dir = Path.home() / ".cache" / "nefon_p1_hf"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", f"{repo}__{config or 'auto'}__{split}__{limit}")
+    cache_fp = cache_dir / f"{slug}.json"
+    if cache_fp.exists():
+        try:
+            cached = json.load(open(cache_fp, encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                log(f"loaded {len(cached)} cached rows from {repo}")
+                return cached
+        except Exception:
+            pass
+
+    headers = {"User-Agent": "qwen4-v3-p1/1.0"}
+    tok = os.environ.get("HF_TOKEN") or ""
+    if not tok:
+        tok_fp = Path.home() / ".cache" / "huggingface" / "token"
+        if tok_fp.exists():
+            tok = tok_fp.read_text(encoding="utf-8").strip()
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+
+    cfg = config
+    sp = split
+    if not cfg:
+        sp_url = f"https://datasets-server.huggingface.co/splits?{urllib.parse.urlencode({'dataset': repo})}"
+        req = urllib.request.Request(sp_url, headers=headers)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            sp_data = json.loads(resp.read().decode("utf-8"))
+        splits = sp_data.get("splits") or []
+        if not splits:
+            return []
+        chosen = next((x for x in splits if x.get("split") == split), splits[0])
+        cfg = str(chosen["config"])
+        sp = str(chosen["split"])
+
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while len(rows) < limit:
+        length = min(100, limit - len(rows))
+        q = urllib.parse.urlencode({"dataset": repo, "config": cfg, "split": sp, "offset": offset, "length": length})
+        req = urllib.request.Request(f"https://datasets-server.huggingface.co/rows?{q}", headers=headers)
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        batch = [r["row"] for r in data.get("rows", [])]
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < length:
+            break
+
+    if rows:
+        try:
+            json.dump(rows, open(cache_fp, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+    log(f"loaded {len(rows)} rows via HF REST from {repo} ({cfg}/{sp})")
+    return rows
+
+
 def _safe_load_hf(repo: str, config: str | None = None, split: str = "train", limit: int = 800) -> list[dict[str, Any]]:
     try:
         from datasets import load_dataset  # type: ignore
@@ -210,9 +276,12 @@ def _safe_load_hf(repo: str, config: str | None = None, split: str = "train", li
             out.append(dict(row))
         log(f"loaded {len(out)} rows from {repo}" + (f" ({config})" if config else ""))
         return out
-    except Exception as e:
-        log(f"skip {repo} ({config or 'default'}): {type(e).__name__}: {e}")
-        return []
+    except Exception:
+        try:
+            return _fetch_hf_rest(repo, config=config, split=split, limit=limit)
+        except Exception as e:
+            log(f"skip {repo} ({config or 'default'}): {type(e).__name__}: {e}")
+            return []
 
 
 def collect_de_klexikon_pairs(rng: random.Random, max_pairs: int = 550) -> list[dict[str, Any]]:
