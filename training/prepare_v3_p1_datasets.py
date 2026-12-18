@@ -470,11 +470,11 @@ def collect_helpsteer2_and_dolphin_smoltalk(rng: random.Random, max_pairs: int =
         if len(pairs) >= max_pairs // 2:
             break
 
-    # 2. HuggingFaceH4/no_robots (clean human prose; DolphinLabeled 404 on REST)
+    # 2. HuggingFaceH4/no_robots (clean human prose; limit=1000 stays comfortably under HF 429 burst)
     for tag, repo, lic in (
         ("norobots", "HuggingFaceH4/no_robots", "cc-by-nc"),
     ):
-        rows = _safe_load_hf(repo, None, "train", limit=1500)
+        rows = _safe_load_hf(repo, None, "train", limit=1000)
         for i, r in enumerate(rows):
             flags = r.get("flags")
             if isinstance(flags, dict):
@@ -507,19 +507,26 @@ def collect_everyday_agentic_replay_pairs(rng: random.Random, max_pairs: int = 7
     fp = REPO_ROOT / "training" / "tier1_v2_safe_mix.jsonl"
     if not fp.exists():
         return pairs
-    buckets: dict[str, list[dict[str, Any]]] = {"code": [], "tool": [], "de": [], "easy": [], "math": []}
+    buckets: dict[str, list[dict[str, Any]]] = {"code": [], "tool": [], "de": [], "easy": [], "general": []}
     for ln in open(fp, encoding="utf-8"):
         if not ln.strip():
             continue
         r = json.loads(ln)
-        cat = str(r.get("cat") or r.get("category") or r.get("src") or "").lower()
-        for bk in buckets:
-            if bk in cat:
-                buckets[bk].append(r)
-                break
+        comp = str(r.get("component") or r.get("cat") or r.get("category") or "").lower()
+        c_txt = str(r.get("content") or r.get("response") or "")
+        if "```" in c_txt or "def " in c_txt or "function " in c_txt:
+            buckets["code"].append(r)
+        elif c_txt.strip().startswith("{") or '"tool"' in c_txt or "<tool_call>" in c_txt or "tool" in comp:
+            buckets["tool"].append(r)
+        elif "de" in comp or german_word_ratio(c_txt) > 65.0:
+            buckets["de"].append(r)
+        elif "easy" in comp or "rewrite" in comp:
+            buckets["easy"].append(r)
+        else:
+            buckets["general"].append(r)
     for bk, rows in buckets.items():
         rng.shuffle(rows)
-        quota = max_pairs // len(buckets)
+        quota = max(120, max_pairs // len(buckets))
         added = 0
         for i, r in enumerate(rows):
             prompt = _clean_text(str(r.get("prompt") or ""))
@@ -531,12 +538,11 @@ def collect_everyday_agentic_replay_pairs(rng: random.Random, max_pairs: int = 7
                     elif m.get("role") == "assistant" and not ans:
                         ans = _clean_text(str(m.get("content") or ""))
             c_ans, _ = split_inline_reasoning(ans, "")
-            if not prompt or word_count(c_ans) < 12 or len(c_ans) > 1500:
+            if not prompt or word_count(c_ans) < 10 or len(c_ans) > 1500:
                 continue
             if REFUSAL_RE.search(c_ans) or PREACHY_RE.search(c_ans) or SLOP_RE.search(c_ans):
                 continue
             lang = "de" if german_word_ratio(c_ans) > 60.0 else "en"
-            # For code/tool/everyday replay: contrast clean direct output vs preamble/slop/register-bleed!
             op_name, op_fn = (
                 ("bluf_break", degrade_bluf_break),
                 ("slop_inject", degrade_slop_inject),
@@ -546,7 +552,8 @@ def collect_everyday_agentic_replay_pairs(rng: random.Random, max_pairs: int = 7
             added += 1
             if added >= quota:
                 break
-    log(f"built {len(pairs)} everyday/coding/tool replay protection pairs from tier1_v2_safe_mix.jsonl")
+    bcounts = {k: len(v) for k, v in buckets.items()}
+    log(f"built {len(pairs)} everyday/coding/tool replay protection pairs from tier1_v2_safe_mix.jsonl (buckets={bcounts})")
     return pairs
 
 
