@@ -60,7 +60,16 @@ def log(msg: str) -> None:
 def _load_rw_module():
     if "colab_run_realworld_coding" in sys.modules:
         return sys.modules["colab_run_realworld_coding"]
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "colab_run_realworld_coding.py")
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "colab_run_realworld_coding.py"),
+        os.path.join(REPO, "scripts", "colab_run_realworld_coding.py"),
+    ]
+    path = next((p for p in candidates if os.path.isfile(p)), "")
+    if not path:
+        import subprocess
+
+        subprocess.run(["git", "clone", "--depth", "1", REPO_URL, REPO], check=True)
+        path = os.path.join(REPO, "scripts", "colab_run_realworld_coding.py")
     spec = importlib.util.spec_from_file_location("colab_run_realworld_coding", path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load {path}")
@@ -278,7 +287,9 @@ def run_arm(api, work_dir: str, url: str, arm: str, model_path: str) -> None:
         _upload(api, aime_out, remote_asset_path(arm, "aime"))
 
         clarity_out = local_arm_path(work_dir, arm, "clarity_48")
-        rw.run_cmd(build_clarity_cmd(REPO, url, arm, clarity_out))
+        rw.run_cmd(build_clarity_cmd(REPO, url, arm, clarity_out), check=False)
+        if not os.path.isfile(clarity_out):
+            raise RuntimeError(f"clarity_48 produced no output at {clarity_out}")
         _upload(api, clarity_out, remote_asset_path(arm, "clarity_48"))
     finally:
         rw._stop_server(srv)
@@ -377,6 +388,7 @@ def run_live() -> int:
         rw.run_cmd(["git", "-C", REPO, "reset", "--hard", "origin/main"], check=False)
 
     rw._bootstrap_fresh_vm(REPO)
+    rw._prune_hf_model_caches()
 
     from huggingface_hub import HfApi, snapshot_download
 

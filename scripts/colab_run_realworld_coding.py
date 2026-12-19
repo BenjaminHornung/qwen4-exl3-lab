@@ -304,11 +304,17 @@ def _prune_hf_model_caches() -> None:
         for fn in os.listdir(blobs_dir):
             fp = os.path.join(blobs_dir, fn)
             try:
-                st = os.stat(fp)
-                if (st.st_dev, st.st_ino) not in keep_inodes:
-                    os.remove(fp)
+                if os.path.isdir(fp) and not os.path.islink(fp):
+                    shutil.rmtree(fp, ignore_errors=True)
+                else:
+                    st = os.stat(fp)
+                    if (st.st_dev, st.st_ino) not in keep_inodes:
+                        os.remove(fp)
             except OSError:
                 pass
+    xet_dir = "/root/.cache/huggingface/xet"
+    if os.path.isdir(xet_dir):
+        shutil.rmtree(xet_dir, ignore_errors=True)
     free_gb = shutil.disk_usage("/").free / (1024 ** 3)
     log(f"pruned HF model caches -> / free = {free_gb:.1f} GiB")
 
