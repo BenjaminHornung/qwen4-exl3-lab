@@ -387,7 +387,12 @@ def run_live() -> int:
         rw.run_cmd(["git", "-C", REPO, "fetch", "--depth", "1", "origin", "main"], check=False)
         rw.run_cmd(["git", "-C", REPO, "reset", "--hard", "origin/main"], check=False)
 
+    # Reload rw from freshly synced REPO so cache-pruning fixes take effect immediately
+    sys.modules.pop("colab_run_realworld_coding", None)
+    global rw
+    rw = _load_rw_module()
     rw._bootstrap_fresh_vm(REPO)
+    shutil.rmtree("/root/.cache/huggingface/hub/blobs", ignore_errors=True)
     rw._prune_hf_model_caches()
 
     from huggingface_hub import HfApi, snapshot_download
