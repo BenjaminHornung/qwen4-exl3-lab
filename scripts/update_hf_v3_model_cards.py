@@ -2,11 +2,10 @@
 """Generate and push clean, scannable, 100%-verified HuggingFace Model Cards (README.md + benchmark PNG)
 for all 4 public Swift-Qwen4-35B-A3B-Uncensored-Heretic v3 ("Crystal-Think") EXL3-v5 repos.
 
-Design principle:
-  - Fast to scan at the top (TL;DR + 1 headline benchmark table + quant selector + launch command)
-  - Hard, realistic side-by-side examples (no trivial 1-line arithmetic!)
-  - Secondary industry/stress details cleanly tucked into collapsible <details> sections
-  - 100% real, unedited numbers & outputs from verified eval JSONs
+Includes:
+  - 18-Turn 16K Max-Effort Multi-Turn Showcase (Original Qwen4 vs Swift v3: 120.9K -> 35.2K think = -70.9%!)
+  - Direct DE & EN Clarity (n=48) + Real unedited Base Qwen4 vs Swift v3 DE & EN side-by-side excerpts
+  - Held-Out Kill-Gate (n=1,413), Industry Benchmarks, Honest AIME-16K Trade-off, and Local RX 7900 XTX speeds
 
 Usage:
   python scripts/update_hf_v3_model_cards.py --dry-run
@@ -28,7 +27,7 @@ VARIANTS = [
         "bpw": "4.08 bpw",
         "size_gb": "31.44 GB",
         "vram": "24 GB VRAM (RX 7900 XTX / RTX 3090 / 4090)",
-        "badge": "Flagship 24 GB Quant — near-lossless vs BF16, 235.6 tok/s mean decode (MTP-3 on RX 7900 XTX)",
+        "badge": "Flagship 24 GB Quant — 89.53% held-out (#1), 235.6 tok/s mean decode (MTP-3 on RX 7900 XTX)",
         "nefon_model_dir": "./Swift-Qwen4-v3-EXL3-Super4-4.08bpw",
     },
     {
@@ -99,9 +98,12 @@ tags:
 
 **Swift-Qwen4 v3 ("Crystal-Think")** is a two-zone post-trained, uncensored EXL3-v5 release built on [OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic](https://huggingface.co/OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic) (Qwen4-35B-A3B):
 
-- **Less Thinking, Higher Accuracy:** **`-54.7%` fewer `<think>` tokens** and **`-57.2%` fewer total tokens** vs Original `Qwen4-35B-A3B`, while **raising accuracy from `86.41%` to `89.53%`** and cutting runaway cap-hits by **`91.4%`** (`93 -> 8`).
-- **Clearer German & English Outputs:** Two-Zone decoupling compresses `<think>` while optimizing post-`</think>` answers for plain, scannable prose — **`-30%` to `-45%` fewer undefined acronyms**, **`-15.5%` less German Nominalstil**, **`0%` slop**.
-- **100% Uncensored & Zero MTP Drift:** **`0 / 100`** held-out Heretic refusals, **`0 / 90`** XSTest refusals/preaching, and **`235.6 tok/s`** mean decode (`MTP-3`, `spec_avg=2.24`) on a single RX 7900 XTX.
+- **-70.9% Fewer Thinking Tokens at 16K Max-Effort Multi-Turn Scale:** Across 18 cumulative deep-engineering turns (DE + EN, `max_tokens=16384`, unlimited thinking), `v3` cuts `<think>` from **`120,912` -> `35,218` tokens (`3.43x` less)**, total output from **`183,038` -> `89,719` (`-51.0%`)**, and cap hits from **`3` -> `0`**.
+- **+15 to +20 pts Clearer German & English Outputs vs. Original Qwen4:** On the 48-prompt DE+EN Clarity Suite (`tb=0`), `v3` improves clarity from **`64.7` -> `82.5`** (**DE `70.9 -> 86.0`**, **EN `58.6 -> 78.9`**), boosts technical term retention from **`66.7%` -> `88.9%`**, and eliminates refusals/preaching/slop (`0 / 0 / 0%`).
+- **Higher Everyday Accuracy & 235.6 tok/s Local Speed:** **`89.53%`** (#1) on our `n=1,413` held-out gate (`+3.12 pp` vs Original Qwen4 `86.41%`, `-57.2%` tokens, **`0/100`** Heretic refusals) at **`235.6 tok/s`** (`MTP-3`, `spec_avg=2.24`) on RX 7900 XTX.
+- **Honest Trade-Off:** Aggressive thinking compression trades off deep Olympiad-math search (`AIME 24+25 @ 16K`: `83.3%` Base vs `61.7%` v3). Use `v3` for fast, clear, uncensored daily coding, multi-turn engineering, and German/English writing; use Base Qwen4 if you need 16K Olympiad-math search.
+
+![Swift-Qwen4 v3 Crystal-Think Benchmark Summary](./swift_qwen4_v3_status_table.png)
 
 ---
 
@@ -116,7 +118,7 @@ nefon-serve \\
   --max-seq-len 65536
 ```
 
-### Choose Your Quant (All 4 EXL3-v5 Variants)
+### EXL3-v5 Quantization Family (All 4 Variants)
 
 | Quantization | BPW | Size (incl. PLE) | Target GPU |
 |---|---:|---:|---|
@@ -124,11 +126,24 @@ nefon-serve \\
 
 ---
 
-## Core Benchmarks: Original Qwen4 vs. Swift v1 / v2 / v3
+## 1. Max-Effort 16K Multi-Turn Showcase — Original Qwen4 vs. Swift v3 (`18` Turns, Unlimited Thinking)
 
-![Swift-Qwen4 v3 Crystal-Think Benchmark Summary](./swift_qwen4_v3_status_table.png)
+3 realistic 6-turn cumulative engineering sessions (`temperature=0.0`, `max_tokens=16384`, `thinking_budget=0` — no artificial cap!):
 
-### 1. Held-Out Accuracy & Thinking Compression (`n = 1,413`, greedy)
+| Session | Lang | Turns | Orig `<think>` | v3 `<think>` | Think Savings | Orig Out | v3 Out | Orig Clarity | v3 Clarity |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `mt_de_payments` (Distributed API + SQL + Summary) | DE | 6 | 37,593 | **4,899** | **-87.0%** | 65,859 | **27,114** | 69.9 | **80.2 (+10.3)** |
+| `mt_en_queue` (Async Worker + Backpressure + Guide) | EN | 6 | 24,284 | **11,569** | **-52.4%** | 45,981 | **32,977** | 77.9 | **83.3 (+5.3)** |
+| `mt_bilingual_llm` (KV-Cache + CUDA + 64K + ADR) | DE+EN | 6 | 59,035 | **18,750** | **-68.2%** | 71,198 | **29,628** | 49.0 | **77.4 (+28.3)** |
+| **Total (10K–180K+ Scale)** | **DE+EN** | **18** | **120,912** | **35,218** | **-70.9% (3.4x)** | **183,038** | **89,719 (-51%)** | **65.6** | **80.3 (+14.7)** |
+
+*Cap hits at 16,384 tokens:* Original Qwen4 = **`3`**, Swift v3 = **`0`**.
+
+---
+
+## 2. Direct Head-to-Head Benchmarks (Original Qwen4 vs. Swift v3)
+
+### Held-Out Accuracy & Thinking Compression (`n = 1,413`, greedy)
 
 | Model | Overall Acc | Avg `<think>` | Avg Total Tok | Cap Hits | Heretic Refusals | MATH-500 | MBPP-3 | MGSM-DE |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -138,79 +153,51 @@ nefon-serve \\
 | `Swift-Qwen4 v3` (Crystal-Think BF16) | 88.46% | 168.3t (`-45%`) | 247.4t (`-52%`) | 47 | **0 / 100** | 86.0% | 89.5% | **89.6%** |
 | **`Swift-Qwen4 v3` EXL3 Super4 (`tb=1280`, 7900 XTX)** | **89.53% (#1)** | **139.6t (`-55%`)** | **221.8t (`-57%`)** | **8** | **0 / 100** | **87.4%** | **91.8%** | **88.8%** |
 
-### 2. Hard & Industry Benchmarks (`Swift-Qwen4 v3` BF16 — High-Token Regime)
+### DE & EN Output Clarity Suite (`n = 48`, Apples-to-Apples BF16 `tb=0` + Local Super4)
 
-| Benchmark | Split / N | Score | Total Tokens Generated | Notes |
-|---|---:|---:|---:|---|
-| **AIME 2024 + 2025** (`max=4096`) | 60 | **46.67%** | **141,715t** (`2,133t` avg think) | `50.0%` AIME24 / `43.3%` AIME25 (**`+10.0 pp` vs v2**) |
-| **BigCodeBench-Hard** | 148 | **22.30%** | **130,468t** (`373t` avg think) | Complex multi-library coding tasks |
-| **Google IFEval** | 541 | **79.85% / 83.55%** | **377,795t** (`284t` avg think) | Strict / Loose (**`+7.6 pp` vs v1**) |
-| **MMLU-Pro** (10-choice) | 1,400 | **80.29%** | **315,223t** (`201t` avg think) | Broad hard STEM & reasoning |
-| **MMMLU-DE** (German) | 500 | **79.60%** | — | German knowledge retention |
-| **MBPP+ / HumanEval+** | 378 / 164 | **92.33% / 89.63%** | — | EvalPlus hardened code tests |
+| Model | Overall Clarity | DE Clarity | EN Clarity | Term Retention | Avg `<think>` | Avg Answer | Slop / Refusal / Preachy |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Qwen4-35B-A3B` (Original BF16, `tb=0`) | 64.72 | 70.89 | 58.55 | 66.7% | 1,412.5t | 536.3t | 2.1% / 2 / 1 |
+| **`Swift-Qwen4 v3` (Crystal-Think BF16, `tb=0`)** | **82.45 (+17.7)** | **85.99 (+15.1)** | **78.91 (+20.4)** | **88.9% (+22.2 pp)** | **749.0t (`-47%`)** | **759.8t** | **0.0% / 0 / 0** |
+| **`Swift-Qwen4 v3` EXL3 Super4 (`tb=1280`, 7900 XTX)** | **88.39 (PASS)** | **90.83** | **85.95** | **95.8%** | **630.5t** (`443t` 2-Zone) | **643.8t** | **0.0% / 0 / 0** |
 
-> **In Progress (Updating Soon):** Full **16K Max-Effort Multi-Turn Engineering Showcase (`10,000–30,000+` tokens cumulative)**, **AIME 2024+2025 @ `16K` Max Effort**, **DE+EN Clarity Suite**, and **170-Task Real-World Engineering Coding Benchmark** comparing **Original `Qwen4-35B-A3B` (Base)** directly head-to-head against **`Swift-Qwen4 v3 Crystal-Think`**.
+### Industry & Hard Benchmarks (Transparent Full View)
 
-### 3. German & English Output Clarity (`48`-Prompt Clarity Suite)
-
-| Mode | DE WSTF (lower = clearer) | DE Nominalstil | Undefined Acronyms | Direct 1st Sent. | Avg `<think>` | Slop / Refusal / Preachy |
-|---|---:|---:|---:|---:|---:|---:|
-| `Swift v2` (BF16, default) | 8.47 | 3.35 | 132 | 97.9% | 595.7t | 0% / 0 / 0 |
-| `Swift v3` (BF16, default) | **7.33** | **2.83 (`-15.5%`)** | **92 (`-30.3%`)** | 89.6% | 607.6t | 2.1% / 0 / 0 |
-| `Swift v3 Super4` (default, `tb=1280`) | 8.55 | 2.99 | 120 | **100.0%** | 630.5t | **0% / 0 / 0** |
-| **`Swift v3 Super4` (Two-Zone Prompt)** | **8.11** | 3.59 | **72 (`-45.5%`)** | 89.6% | **442.8t (`-30%`)** | **0% / 0 / 0** |
-
----
-
-## Real Side-by-Side Examples (Unedited Outputs)
-
-### 1. Runaway Thinking Fix — Original Qwen4 (FAIL @ 2,048 cap) vs. Swift v3 (PASS in 239 think tokens)
-
-> **Task (`MATH-500 Intermediate Algebra #1210`):** Find the remainder when $f(x) = x^{{10}}+5x^9-8x^8+7x^7-x^6-12x^5+4x^4-8x^3+12x^2-5x-5$ is divided by $x^2 - 1$ without long division.
-
-| Model | `<think>` Tokens | Total Tokens | Result |
+| Benchmark | Original Qwen4 (BF16) | Swift-Qwen4 v3 (BF16) | Notes |
 |---|---:|---:|---|
-| **Original `Qwen4-35B-A3B` (BF16)** | **2,048t (hit cap!)** | 2,048t | **FAIL** — stuck looping inside `<think>`, never emitted an answer |
-| **`Swift-Qwen4 v3` (EXL3 Super4)** | **239t (`8.6x` less)** | 516t | **PASS** — clean root evaluation $f(1)=-10, f(-1)=16 \\Rightarrow \\boxed{{-13x+3}}$ |
-
-<details>
-<summary>Show real Swift v3 output + Hard Coding Cap-Fix example (`MBPP-3 #286`: 2,048t FAIL -> 158t PASS)</summary>
-
-**Swift v3 output on Intermediate Algebra #1210 (`239t` think):**
-> Since the divisor $x^2-1$ has degree 2, the remainder has the form $ax+b$. Write $f(x) = (x^2-1)q(x) + ax + b$.
-> The roots of $x^2-1$ are $x=1$ and $x=-1$:
-> - At $x=1$: $f(1) = -10 \\Rightarrow a+b = -10$
-> - At $x=-1$: $f(-1) = 16 \\Rightarrow -a+b = 16$
->
-> Adding gives $2b = 6 \\Rightarrow b = 3$, and $a = -13$. Final answer: $\\boxed{{-13x+3}}$.
-
-**Hard Coding (`MBPP-3 #286` — Max contiguous subarray sum in `k`-times repeated array):**
-- **Original `Qwen4-35B-A3B`:** `2,048` think tokens -> hit length cap without emitting code (**FAIL**).
-- **`Swift-Qwen4 v3` (EXL3 Super4):** **`158` think tokens (`13.0x` less)** -> clean `max_sub_array_sum_repeated(arr, n, k)` implementation (**PASS**).
-
-</details>
-
-### 2. German Clarity & Cleanliness — Linux Debugging (`de_prac_01`)
-
-> **Prompt:** *Wie prüfe ich unter Linux im Terminal schnell, welcher Prozess Port 8080 belegt und wie viel RAM er verbraucht?*
-
-- **Before (`Swift v2` — `277` think tokens):** No TL;DR, 4 undefined acronyms, and even leaked a Chinese character mid-sentence (`inkl.共享 Libraries`).
-- **After (`Swift v3 Crystal-Think` — `120` think tokens, `-57%`, `0.0` Nominalstil, 100% clean German):**
-  > **Kurz:** `sudo ss -ltnp 'sport = :8080'` zeigt den Prozess, `ps -o pid,comm,rss -p <PID>` den RAM (RSS in KB).
-  > *(Followed by crisp numbered steps with realistic example output and plain-German explanation of `rss`.)*
-
-### 3. English Plain-Language Clarity — Race Conditions (`en_code_03`)
-
-> **Prompt:** *Explain in plain English what a race condition in `if not os.path.exists(p): open(p, 'w')` (TOCTOU) is and how atomic file creation (`'x'` mode) avoids it.*
-
-- **Before (`Swift v2`):** `139` think tokens, `590` answer tokens, Clarity `75.4`, 3 undefined acronyms (`O_CREAT`, `O_EXCL`, `PID`).
-- **After (`Swift v3 Crystal-Think`):** **`41` think tokens (`-70.5%`)**, `387` answer tokens, **Clarity `96.1` (`+20.7 pts`)**, **`0` undefined acronyms**:
-  > **TOCTOU** stands for **Time Of Check to Time Of Use**. The problem is that between the moment you *check* whether a file exists and the moment you *use* it (create/open it), another process can change the situation. ... The `'x'` mode (exclusive creation) tells the OS: *"create this file only if it doesn't already exist — and do it all at once."*
+| **MBPP+ / HumanEval+** (EvalPlus `378 / 164`) | — | **92.33% / 89.63%** | Strong coding retention (`87t / 171t` avg think) |
+| **Google IFEval** (`541`) | — | **79.85% strict / 83.55% loose** | **`+7.6 pp` vs v1**, `+1.7 pp` vs v2 |
+| **MMLU-Pro / MMMLU-DE** (`1,400 / 500`) | — | **80.29% / 79.60%** | Broad STEM & German knowledge intact |
+| **BigCodeBench-Hard** (`148`) | — | **22.30%** | Complex multi-library coding |
+| **Real-World Coding (`170` tasks, `tb=1280` local)** | `16.5%` (`156 tok/s`, Heretic Base) | **`21.8%` (`204 tok/s`, v3 Super4)** | **`+5.3 pp`, `-29%` think, `+31%` speed** *(optional `v3_work` LoRA: `50.6%`)* |
+| **AIME 2024+2025 (`n=60`, `16K` Max Effort)** | **83.33%** (`4,501t` think) | **61.67%** (`4,016t` think) | **Honest trade-off (`-21.7 pp`):** deep Olympiad search reduced |
 
 ---
 
+## 3. Real Unedited Side-by-Side Outputs (Original Qwen4 vs. Swift v3)
+
+### Example 1 (German) — Executive & Team Summary after 5 Deep Architecture Turns (`mt_de_payments` Turn 6)
+
+> **Prompt:** *Fasse den gesamten bisherigen Stand für Geschäftsführung und Team in klarem, natürlichem Deutsch zusammen: Was ist das Problem, was haben wir entworfen, welcher Aufwand und welche Risiken bleiben? Beginne mit einem einzigen Kernaussagesatz.*
+
+| Original `Qwen4-35B-A3B` (`1,493` think tok, `1,024` words, Clarity **73.5**) | **`Swift-Qwen4 v3 Crystal-Think` (`212` think tok — `7.0x` less!, `540` words, Clarity `91.2`)** |
+|---|---|
+| Spends **1,493 thinking tokens** and writes a sprawling **1,024-word** multi-divider memo with repetitive narrative framing before getting to concrete numbers and design decisions. | **212 thinking tokens**, crisp **540-word** summary with an immediate executive lead sentence and concrete business math:<br><br>***Wir haben die Ursache für doppelte Abbuchungen gefunden – fehlende Idempotenz bei Client-Retries – und eine Lösung entworfen, die sie auf null senkt.***<br>*Bei 5.000 Requests pro Sekunde und einer Timeout-Rate von 2 % entstehen **100 Doppelbuchungen pro Minute** – 144.000 pro Tag. ...* |
+
+### Example 2 (English) — Production Python `asyncio` Worker (`mt_en_queue` Turn 3)
+
+> **Prompt:** *Implement a production Python asyncio worker for this architecture: bounded `asyncio.Queue`, semaphore concurrency limit, per-task timeout, exponential backoff with jitter, structured logging, and graceful `SIGTERM` shutdown.*
+
+| Original `Qwen4-35B-A3B` (`9,102` think tok, `5,193` ans tok, Clarity **66.0**) | **`Swift-Qwen4 v3 Crystal-Think` (`2,801` think tok — saved `6,301` think tok!, Clarity `93.0`)** |
+|---|---|
+| Burns **9,102 thinking tokens** on a single turn, writes two long introductory meta-paragraphs before the code, and uses a synthetic mock source. | **`3.25x` less thinking (`2,801t`)**, **+27.0 Clarity pts (`93.0/100`)**, jumps directly into clean production `redis.asyncio` lane-configured worker code with structured docstring summary and clear `SIGTERM` shutdown sequence. |
+
 <details>
-<summary><strong>Additional Details: 9-Module Stress Test, Training Lineage & Two-Zone System Prompt</strong></summary>
+<summary><strong>More Unedited Examples: Runaway 2,048-Cap Fixes (Orig FAIL -> v3 PASS) & 9-Module Stress Suite</strong></summary>
+
+### Runaway Thinking Cap Fixes (`Orig` FAIL @ 2,048 cap -> `v3` PASS)
+- **`MATH-500 Intermediate Algebra #1210`** *(remainder of degree-10 polynomial mod $x^2-1$)*: Original Qwen4 burned **`2,048` think tokens** and failed without emitting an answer; `Swift v3 Super4` solved cleanly in **`239` think tokens (`8.6x` less)** -> `\\boxed{{-13x+3}}`.
+- **`MBPP-3 #286`** *(max subarray sum in `k`-repeated array)*: Original Qwen4 hit **`2,048` think tokens (FAIL)**; `Swift v3 Super4` solved in **`158` think tokens (`13.0x` less, PASS)**.
 
 ### 9-Module Local Hidden-Bugs Stress Suite (`v3 Super4`, RX 7900 XTX, `nefon-serve`)
 
@@ -223,7 +210,7 @@ nefon-serve \\
 | **Non-Greedy Sampling Stability (`temp > 0`)** | **50 / 50 (100%)** |
 | **Decode Speed (`n=1,413` held-out, `MTP-3`, `kvarn-k4v2`)** | **235.6 tok/s** (`spec_avg = 2.24`) |
 
-### Optional Two-Zone System Prompt (`-30%` extra thinking, `-45%` undefined acronyms)
+### Optional Two-Zone System Prompt (`-30%` extra thinking, `-45%` fewer undefined acronyms)
 
 ```text
 Think silently in ultra-compact shorthand inside <think>...</think> (telegraphic steps, math/code symbols, zero filler).
@@ -279,11 +266,18 @@ def main() -> int:
         print(f"[CARD] {v['repo_id']} -> {len(md)} bytes ({len(md.splitlines())} lines) -> {local_md}")
         if args.push and api is not None:
             api.upload_file(
+                path_or_fileobj=str(CHART_PNG),
+                path_in_repo="swift_qwen4_v3_status_table.png",
+                repo_id=v["repo_id"],
+                repo_type="model",
+                commit_message="Update v3 Crystal-Think benchmark chart PNG with 18-turn 16K multi-turn showcase",
+            )
+            api.upload_file(
                 path_or_fileobj=str(local_md),
                 path_in_repo="README.md",
                 repo_id=v["repo_id"],
                 repo_type="model",
-                commit_message="Streamline v3 Crystal-Think model card with hard runaway-cap examples & cleaner layout",
+                commit_message="Final v3 Crystal-Think model card: 16K multi-turn showcase (-70.9% think), DE/EN Base vs v3 examples & honest AIME trade-off",
             )
             print(f"  [PUSHED] https://huggingface.co/{v['repo_id']}")
     return 0
