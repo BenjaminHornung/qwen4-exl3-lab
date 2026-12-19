@@ -459,12 +459,16 @@ def main() -> int:
         run_cmd(["git", "-C", REPO, "fetch", "--depth", "1", "origin", "main"], check=False)
         run_cmd(["git", "-C", REPO, "reset", "--hard", "origin/main"], check=False)
 
-    if not os.path.isdir(BENCH_DIR):
-        run_cmd(["git", "clone", "--depth", "1", BENCH_URL, BENCH_DIR])
-    else:
-        run_cmd(["git", "-C", BENCH_DIR, "pull", "--ff-only"], check=False)
-
     from huggingface_hub import HfApi, hf_hub_download, snapshot_download  # type: ignore
+
+    # Fetch private benchmark JSONLs securely from our private HF assets repo (zero GitHub auth needed on Colab!)
+    os.makedirs(BENCH_DIR, exist_ok=True)
+    for fn in ("prompts_only.jsonl", "tasks.jsonl"):
+        dst = os.path.join(BENCH_DIR, fn)
+        if not os.path.isfile(dst):
+            src = hf_hub_download(ASSETS_REPO, f"realworld_coding_bench/{fn}", repo_type="dataset", token=hf_token)
+            shutil.copyfile(src, dst)
+    log(f"loaded private benchmark files into {BENCH_DIR}")
 
     api = HfApi(token=hf_token)
     existing_hf = set()
