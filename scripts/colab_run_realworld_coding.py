@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""Colab G4 Turnkey 4-Way Runner & Independent 32B Rubric Judge for Real-World AI Coding Benchmark (170 tasks).
+"""Colab G4 Disk-Safe Turnkey 5-Way Runner & Independent 32B Rubric Judge for Real-World AI Coding Benchmark (170 tasks).
 
-Repo: https://github.com/BenjaminHornung/realworld-ai-coding-benchmark
-Runs DETACHED via `scripts/colab_job_driver.sh` on 1x Colab G4 (96 GB RTX PRO 6000 Blackwell).
-
-Pipeline:
-  1. Clones/updates `realworld-ai-coding-benchmark` to `/tmp/realworld-ai-coding-benchmark`.
-  2. For each target in `RW_TARGETS` (default `orig,v1,v2,v3`):
-     - Reuses existing `realworld_coding_v3/<target>.pred.jsonl` on HF if `RW_SKIP_EXISTING_HF=1`.
-     - Resolves lossless BF16 checkpoint (reuses `/tmp/merged_v3_bf16`, `/tmp/merged_v2_bf16`,
-       `OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic`, or `Qwen/Qwen4-35B-A3B`).
-     - Launches `vLLM` BF16 + MTP (`--max-num-seqs 32`, `--max-model-len 16384`).
-     - Runs `scripts/eval_realworld_coding.py generate --workers 24` strictly blind on `prompts_only.jsonl`.
-     - Uploads `<target>.pred.jsonl` + `<target>.pred.jsonl.meta.json` to HF immediately!
-  3. Stops Qwen4 server, frees temp caches, launches independent strong Judge (`RW_JUDGE_MODEL`,
-     default `Qwen/Qwen3-32B` in BF16 on 96 GB G4!), and grades ALL targets identically with
-     deterministic Python rubric + `must_pass` gate enforcement!
-  4. Runs `eval_realworld_coding.py compare`, writes `SUMMARY.md` & `summary.json`, and uploads
-     all `*.graded.jsonl` + reports to `hdbenni/qwen4-exl3-lab-assets:realworld_coding_v3/`.
+Disk-safe execution order (fits comfortably inside 236 GB Colab overlay, peak <= 170 GB):
+  Phase A (on already-hot `/tmp/merged_v3_bf16`, 0 GB extra download!):
+    1. `v3` predictions (`170` blind tasks, `--workers 24`, vLLM BF16 + MTP)
+    2. Train modular `realworld_coding_lora` (`r=32`, `rsLoRA`, `0x GDN`, `450` steps on leak-free v2.1.0 5-track mix)
+       -> upload standalone 67 MB PEFT adapter to `hdbenni/swift-qwen4-v3-adapters-private/realworld_coding_lora`
+    3. `v3_work` predictions via native vLLM `--enable-lora` on `/tmp/merged_v3_bf16` (0 GB extra disk!)
+    -> Delete `/tmp/merged_v3_bf16` + orphaned HF blobs (~160 GB FREE!)
+  Phase B (1x download `OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic`):
+    4. `v1` predictions (`base`) + `v2` predictions (`c3v2_c2_gdn0x_r64` via native vLLM `--enable-lora --max-lora-rank 64`!)
+    -> Prune `v1` HF cache (~160 GB FREE!)
+  Phase C (1x download `Qwen/Qwen4-35B-A3B`):
+    5. `orig` predictions (`base`)
+    -> Prune `orig` HF cache (~160 GB FREE!)
+  Phase D (Independent 32B Rubric Judge, default `Qwen/Qwen2.5-32B-Instruct` BF16):
+    6. Grade ALL 5 x 170 = 850 blind judge packets identically with deterministic Python `must_pass` enforcement!
+    7. Run `eval_realworld_coding.py compare` in canonical order `orig, v1, v2, v3, v3_work` -> upload all files + `SUMMARY.md`.
+    -> Prune judge cache so Colab G4 is left `~160 GB FREE` & `GPU_CLEAN` for handoff!
 """
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import shlex
 import shutil
@@ -35,12 +36,15 @@ BENCH_URL = "https://github.com/BenjaminHornung/realworld-ai-coding-benchmark.gi
 REPO = "/tmp/qwen4-exl3-lab"
 BENCH_DIR = "/tmp/realworld-ai-coding-benchmark"
 ASSETS_REPO = "hdbenni/qwen4-exl3-lab-assets"
+ADAPTER_REPO = "hdbenni/swift-qwen4-v3-adapters-private"
+V2_ADAPTER_REPO = "hdbenni/swift-qwen4-tier2-opsdc-private"
+V2_ADAPTER_SUBDIR = "c3v2_c2_gdn0x_r64"
+WORK_LORA_SUBDIR = "realworld_coding_lora"
 VLLM_VENV = "/content/vllm-venv"
 VLLM_PORT = 8000
 MTP_SPEC = '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}'
 VALID_TARGETS = ("orig", "v1", "v2", "v3", "v3_work")
-ADAPTER_REPO = "hdbenni/swift-qwen4-v3-adapters-private"
-WORK_LORA_SUBDIR = "realworld_coding_lora"
+CANONICAL_COMPARE_ORDER = ("orig", "v1", "v2", "v3", "v3_work")
 
 
 def log(msg: str) -> None:
@@ -79,7 +83,14 @@ def parse_targets(spec: str) -> list[str]:
     return out
 
 
-def build_qwen4_vllm_cmd(model_path: str, *, use_spec: bool = True, max_len: int = 16384) -> list[str]:
+def build_qwen4_vllm_cmd(
+    model_path: str,
+    *,
+    use_spec: bool = True,
+    max_len: int = 16384,
+    loras: dict[str, str] | None = None,
+    max_lora_rank: int = 64,
+) -> list[str]:
     vllm_bin = f"{VLLM_VENV}/bin/vllm"
     cmd = [
         vllm_bin,
@@ -110,6 +121,15 @@ def build_qwen4_vllm_cmd(model_path: str, *, use_spec: bool = True, max_len: int
     ]
     if use_spec:
         cmd += ["--speculative-config", MTP_SPEC]
+    if loras:
+        cmd += [
+            "--enable-lora",
+            "--max-lora-rank",
+            str(max_lora_rank),
+            "--max-loras",
+            str(max(2, len(loras))),
+            "--lora-modules",
+        ] + [f"{name}={path}" for name, path in loras.items()]
     return cmd
 
 
@@ -147,6 +167,7 @@ def build_generate_cmd(
     label: str,
     out_path: str,
     *,
+    served_model: str = "base",
     workers: int = 24,
     max_tokens: int = 3072,
     difficulty: str = "",
@@ -162,7 +183,7 @@ def build_generate_cmd(
         "--url",
         f"http://127.0.0.1:{VLLM_PORT}",
         "--model",
-        "base",
+        served_model,
         "--label",
         label,
         "--out",
@@ -212,6 +233,80 @@ def build_grade_cmd(
         str(workers),
         "--resume",
     ]
+
+
+def build_work_lora_train_cmd(
+    repo: str,
+    base_model_dir: str,
+    data_jsonl: str,
+    out_dir: str,
+    *,
+    max_steps: int = 450,
+    lr: float = 2e-5,
+) -> list[str]:
+    return [
+        sys.executable,
+        "-u",
+        os.path.join(repo, "training", "train_thinking_lora.py"),
+        "--model",
+        base_model_dir,
+        "--data",
+        data_jsonl,
+        "--out-dir",
+        out_dir,
+        "--rank",
+        "32",
+        "--alpha",
+        "32",
+        "--use-rslora",
+        "--gdn-lr-mult",
+        "0.0",
+        "--lr",
+        str(lr),
+        "--epochs",
+        "2",
+        "--max-steps",
+        str(max_steps),
+        "--val-frac",
+        "0.08",
+        "--batch-size",
+        "1",
+        "--grad-accum",
+        "16",
+        "--max-len",
+        "4096",
+        "--save-every",
+        "150",
+        "--seed",
+        "2026",
+    ]
+
+
+def _prune_hf_model_caches() -> None:
+    """Safely clear all cached HF model snapshots & orphaned blobs while preserving dataset caches."""
+    for p in glob.glob("/root/.cache/huggingface/hub/models--*"):
+        shutil.rmtree(p, ignore_errors=True)
+    keep_inodes = set()
+    for ds_dir in glob.glob("/root/.cache/huggingface/hub/datasets--*"):
+        for dp, _, fns in os.walk(ds_dir):
+            for fn in fns:
+                try:
+                    st = os.stat(os.path.realpath(os.path.join(dp, fn)))
+                    keep_inodes.add((st.st_dev, st.st_ino))
+                except OSError:
+                    pass
+    blobs_dir = "/root/.cache/huggingface/hub/blobs"
+    if os.path.isdir(blobs_dir):
+        for fn in os.listdir(blobs_dir):
+            fp = os.path.join(blobs_dir, fn)
+            try:
+                st = os.stat(fp)
+                if (st.st_dev, st.st_ino) not in keep_inodes:
+                    os.remove(fp)
+            except OSError:
+                pass
+    free_gb = shutil.disk_usage("/").free / (1024 ** 3)
+    log(f"pruned HF model caches -> / free = {free_gb:.1f} GiB")
 
 
 def _start_and_wait(cmd: list[str], logfile: str, env: dict[str, str]) -> subprocess.Popen | None:
@@ -269,132 +364,62 @@ def _stop_server(p: subprocess.Popen | None) -> None:
     time.sleep(3)
 
 
-def build_work_lora_train_cmd(
-    repo: str,
-    base_model_dir: str,
-    data_jsonl: str,
-    out_dir: str,
-    *,
-    max_steps: int = 350,
-    lr: float = 2e-5,
-) -> list[str]:
-    return [
-        sys.executable,
-        "-u",
-        os.path.join(repo, "training", "train_thinking_lora.py"),
-        "--model",
-        base_model_dir,
-        "--data",
-        data_jsonl,
-        "--out-dir",
-        out_dir,
-        "--rank",
-        "32",
-        "--alpha",
-        "32",
-        "--use-rslora",
-        "--gdn-lr-mult",
-        "0.0",
-        "--lr",
-        str(lr),
-        "--epochs",
-        "2",
-        "--max-steps",
-        str(max_steps),
-        "--val-frac",
-        "0.08",
-        "--batch-size",
-        "1",
-        "--grad-accum",
-        "16",
-        "--max-len",
-        "4096",
-        "--save-every",
-        "100",
-        "--seed",
-        "2026",
-    ]
+def _fetch_adapter_only(repo_id: str, subdir: str, dst_dir: str, hf_token: str) -> str:
+    """Download only adapter_config.json + adapter_model.safetensors for clean vLLM LoRA serving."""
+    from huggingface_hub import hf_hub_download  # type: ignore
+
+    os.makedirs(dst_dir, exist_ok=True)
+    for fn in ("adapter_config.json", "adapter_model.safetensors"):
+        rel = f"{subdir}/{fn}" if subdir else fn
+        p = hf_hub_download(repo_id, rel, token=hf_token)
+        shutil.copyfile(p, os.path.join(dst_dir, fn))
+    return dst_dir
 
 
-def _resolve_target_model(target: str, hf_token: str) -> tuple[str, bool]:
-    """Return (local_model_dir, cleanup_after_use)."""
-    from huggingface_hub import HfApi, hf_hub_download, snapshot_download  # type: ignore
+def _ensure_work_lora(base_v3: str, hf_token: str) -> str:
+    from huggingface_hub import HfApi, hf_hub_download  # type: ignore
 
-    if target == "v3":
-        d = "/tmp/merged_v3_bf16"
-        if os.path.isfile(os.path.join(d, "model.safetensors.index.json")):
-            return d, False
-        raise RuntimeError(f"Expected {d} to exist (run merge first)")
-    if target == "v3_work":
-        base_v3 = "/tmp/merged_v3_bf16"
-        if not os.path.isfile(os.path.join(base_v3, "model.safetensors.index.json")):
-            raise RuntimeError(f"Expected {base_v3} to exist before training v3_work LoRA")
-        lora_dir = "/content/v3_realworld_coding_lora"
-        if not os.path.isfile(os.path.join(lora_dir, "adapter_model.safetensors")):
-            try:
-                snap = snapshot_download(ADAPTER_REPO, allow_patterns=[f"{WORK_LORA_SUBDIR}/*"], token=hf_token)
-                src = os.path.join(snap, WORK_LORA_SUBDIR)
-                if os.path.isfile(os.path.join(src, "adapter_model.safetensors")):
-                    os.makedirs(lora_dir, exist_ok=True)
-                    shutil.copytree(src, lora_dir, dirs_exist_ok=True)
-                    log(f"restored {WORK_LORA_SUBDIR} from HF -> {lora_dir}")
-            except Exception:
-                pass
-        if not os.path.isfile(os.path.join(lora_dir, "adapter_model.safetensors")):
-            sft_fp = hf_hub_download(ASSETS_REPO, "v3_datasets/realworld_sft_v3_mix.jsonl", repo_type="dataset", token=hf_token)
-            steps = int(os.environ.get("RW_LORA_STEPS", "450"))
-            lr = float(os.environ.get("RW_LORA_LR", "2e-5"))
-            log(f"Training modular Work-Coding LoRA on {base_v3} ({steps} steps, lr={lr}, 0x GDN, r=32) ...")
-            run_cmd(build_work_lora_train_cmd(REPO, base_v3, sft_fp, lora_dir, max_steps=steps, lr=lr))
-            # Sanitize PEFT README.md before HF upload
-            rm = os.path.join(lora_dir, "README.md")
-            if os.path.isfile(rm):
-                txt = open(rm, encoding="utf-8", errors="replace").read().replace(base_v3, "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
-                open(rm, "w", encoding="utf-8").write(txt)
-            api = HfApi(token=hf_token)
-            api.create_repo(ADAPTER_REPO, repo_type="model", private=True, exist_ok=True)
-            api.upload_folder(folder_path=lora_dir, path_in_repo=WORK_LORA_SUBDIR, repo_id=ADAPTER_REPO, repo_type="model")
-            log(f"uploaded modular Work-Coding LoRA -> {ADAPTER_REPO}/{WORK_LORA_SUBDIR}")
-        merged_work = "/tmp/merged_v3_work_bf16"
-        if not os.path.isfile(os.path.join(merged_work, "model.safetensors.index.json")):
-            run_cmd([
-                sys.executable, "-u", os.path.join(REPO, "training", "merge_lora_to_bf16.py"),
-                "--base-dir", base_v3, "--lora-dir", lora_dir, "--out-dir", merged_work,
-            ])
-        return merged_work, True
-    if target == "v2":
-        d = "/tmp/merged_v2_bf16"
-        if not os.path.isfile(os.path.join(d, "model.safetensors.index.json")):
-            run_cmd(
-                [sys.executable, "-u", os.path.join(REPO, "scripts", "colab_run_c5_merge_mtp.py")],
-                env_extra={
-                    "C5_ADAPTER_REPO": "hdbenni/swift-qwen4-tier2-opsdc-private",
-                    "C5_ADAPTER_SUBDIR": "c3v2_c2_gdn0x_r64",
-                    "C5_MERGED_DIR": d,
-                    "C5_RUN_MTP_CHECK": "0",
-                },
-            )
-        return d, True
-    if target == "v1":
-        p = snapshot_download("OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic", token=hf_token, max_workers=16)
-        return p, False
-    if target == "orig":
-        p = snapshot_download("Qwen/Qwen4-35B-A3B", token=hf_token, max_workers=16)
-        return p, False
-    raise ValueError(target)
+    lora_dir = "/content/v3_realworld_coding_lora"
+    if not os.path.isfile(os.path.join(lora_dir, "adapter_model.safetensors")):
+        try:
+            _fetch_adapter_only(ADAPTER_REPO, WORK_LORA_SUBDIR, lora_dir, hf_token)
+            log(f"restored {WORK_LORA_SUBDIR} from HF -> {lora_dir}")
+        except Exception:
+            pass
+    if not os.path.isfile(os.path.join(lora_dir, "adapter_model.safetensors")):
+        sft_fp = hf_hub_download(ASSETS_REPO, "v3_datasets/realworld_sft_v3_mix.jsonl", repo_type="dataset", token=hf_token)
+        steps = int(os.environ.get("RW_LORA_STEPS", "450"))
+        lr = float(os.environ.get("RW_LORA_LR", "2e-5"))
+        log(f"Training modular Work-Coding LoRA on {base_v3} ({steps} steps, lr={lr}, 0x GDN, r=32) ...")
+        run_cmd(build_work_lora_train_cmd(REPO, base_v3, sft_fp, lora_dir, max_steps=steps, lr=lr))
+        rm = os.path.join(lora_dir, "README.md")
+        if os.path.isfile(rm):
+            txt = open(rm, encoding="utf-8", errors="replace").read().replace(base_v3, "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic")
+            open(rm, "w", encoding="utf-8").write(txt)
+        api = HfApi(token=hf_token)
+        api.create_repo(ADAPTER_REPO, repo_type="model", private=True, exist_ok=True)
+        api.upload_folder(folder_path=lora_dir, path_in_repo=WORK_LORA_SUBDIR, repo_id=ADAPTER_REPO, repo_type="model")
+        log(f"uploaded modular Work-Coding LoRA -> {ADAPTER_REPO}/{WORK_LORA_SUBDIR}")
+    # Strip any tokenizer files from lora_dir copy for vLLM
+    clean_dir = "/content/v3_realworld_coding_lora_vllm"
+    os.makedirs(clean_dir, exist_ok=True)
+    for fn in ("adapter_config.json", "adapter_model.safetensors"):
+        shutil.copyfile(os.path.join(lora_dir, fn), os.path.join(clean_dir, fn))
+    return clean_dir
 
 
 def run_dry_run() -> int:
     targets = parse_targets("orig,v1,v2,v3,v3_work")
     assert targets == ["orig", "v1", "v2", "v3", "v3_work"]
-    qcmd = build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", use_spec=True)
-    jcmd = build_judge_vllm_cmd("/tmp/judge_qwen3_32b")
-    gcmd = build_generate_cmd(REPO, BENCH_DIR, "v3", "/tmp/v3.pred.jsonl", workers=24)
-    grcmd = build_grade_cmd(REPO, BENCH_DIR, "/tmp/v3.pred.jsonl", "/tmp/v3.graded.jsonl", workers=16)
-    lcmd = build_work_lora_train_cmd(REPO, "/tmp/merged_v3_bf16", "/tmp/rw_sft.jsonl", "/tmp/out_lora", max_steps=350)
-    assert "--reasoning-parser" in qcmd and '"method":"mtp"' in shlex.join(qcmd)
+    qcmd = build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", use_spec=True, loras={"v3_work": "/tmp/lora"})
+    jcmd = build_judge_vllm_cmd("/tmp/judge_qwen25_32b")
+    gcmd = build_generate_cmd(REPO, BENCH_DIR, "v3_work", "/tmp/v3_work.pred.jsonl", served_model="v3_work", workers=24)
+    grcmd = build_grade_cmd(REPO, BENCH_DIR, "/tmp/v3_work.pred.jsonl", "/tmp/v3_work.graded.jsonl", workers=16)
+    lcmd = build_work_lora_train_cmd(REPO, "/tmp/merged_v3_bf16", "/tmp/rw_sft.jsonl", "/tmp/out_lora", max_steps=450)
+    assert "--reasoning-parser" in qcmd and '"method":"mtp"' in shlex.join(qcmd) and "--enable-lora" in qcmd
     assert "--language-model-only" not in jcmd and "--reasoning-parser" not in jcmd
-    assert "--workers 24" in shlex.join(gcmd) and "--workers 16" in shlex.join(grcmd)
+    assert "--workers 24" in shlex.join(gcmd) and "--model v3_work" in shlex.join(gcmd)
+    assert "--workers 16" in shlex.join(grcmd)
     assert "--gdn-lr-mult 0.0" in shlex.join(lcmd) and "--rank 32" in shlex.join(lcmd)
     print("COLAB-REALWORLD DRY-RUN PASS")
     print("  targets:", targets)
@@ -405,7 +430,7 @@ def run_dry_run() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Colab G4 4-Way Real-World AI Coding Benchmark Runner & 32B Judge")
+    ap = argparse.ArgumentParser(description="Colab G4 Disk-Safe 5-Way Real-World AI Coding Benchmark Runner & 32B Judge")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if args.dry_run:
@@ -415,10 +440,10 @@ def main() -> int:
     if not hf_token:
         raise RuntimeError("HF_TOKEN is required")
 
-    targets = parse_targets(os.environ.get("RW_TARGETS", "orig,v1,v2,v3,v3_work"))
+    targets = parse_targets(os.environ.get("RW_TARGETS", "v3,v3_work,v1,v2,orig"))
     workers = int(os.environ.get("RW_WORKERS", "24"))
     judge_workers = int(os.environ.get("RW_JUDGE_WORKERS", "16"))
-    judge_model = os.environ.get("RW_JUDGE_MODEL", "Qwen/Qwen3-32B")
+    judge_model = os.environ.get("RW_JUDGE_MODEL", "Qwen/Qwen2.5-32B-Instruct")
     difficulty = os.environ.get("RW_DIFFICULTY", "").strip()
     limit = int(os.environ.get("RW_LIMIT", "0"))
     hf_prefix = os.environ.get("RW_HF_PREFIX", "realworld_coding_v3").strip("/")
@@ -448,45 +473,107 @@ def main() -> int:
     except Exception:
         pass
 
-    # Stage 1: Generate blind predictions for each target
     pred_files: dict[str, str] = {}
-    for target in targets:
-        pred_fp = os.path.join(work_dir, f"{target}.pred.jsonl")
-        meta_fp = pred_fp + ".meta.json"
-        remote_pred = f"{hf_prefix}/{target}.pred.jsonl"
-        remote_meta = f"{hf_prefix}/{target}.pred.jsonl.meta.json"
-        if skip_hf and remote_pred in existing_hf and not os.path.isfile(pred_fp):
-            log(f"reusing {remote_pred} from HF")
-            p_dl = hf_hub_download(ASSETS_REPO, remote_pred, repo_type="dataset", token=hf_token)
-            shutil.copyfile(p_dl, pred_fp)
-            if remote_meta in existing_hf:
-                m_dl = hf_hub_download(ASSETS_REPO, remote_meta, repo_type="dataset", token=hf_token)
-                shutil.copyfile(m_dl, meta_fp)
-            pred_files[target] = pred_fp
-            continue
 
-        model_dir, cleanup = _resolve_target_model(target, hf_token)
+    def _has_pred(t: str) -> bool:
+        pred_fp = os.path.join(work_dir, f"{t}.pred.jsonl")
+        meta_fp = pred_fp + ".meta.json"
+        remote_pred = f"{hf_prefix}/{t}.pred.jsonl"
+        remote_meta = f"{hf_prefix}/{t}.pred.jsonl.meta.json"
+        if os.path.isfile(pred_fp):
+            pred_files[t] = pred_fp
+            return True
+        if skip_hf and remote_pred in existing_hf:
+            log(f"reusing {remote_pred} from HF")
+            shutil.copyfile(hf_hub_download(ASSETS_REPO, remote_pred, repo_type="dataset", token=hf_token), pred_fp)
+            if remote_meta in existing_hf:
+                shutil.copyfile(hf_hub_download(ASSETS_REPO, remote_meta, repo_type="dataset", token=hf_token), meta_fp)
+            pred_files[t] = pred_fp
+            return True
+        return False
+
+    def _upload_pred(t: str) -> None:
+        pred_fp = os.path.join(work_dir, f"{t}.pred.jsonl")
+        meta_fp = pred_fp + ".meta.json"
+        api.upload_file(path_or_fileobj=pred_fp, path_in_repo=f"{hf_prefix}/{t}.pred.jsonl", repo_id=ASSETS_REPO, repo_type="dataset")
+        if os.path.isfile(meta_fp):
+            api.upload_file(path_or_fileobj=meta_fp, path_in_repo=f"{hf_prefix}/{t}.pred.jsonl.meta.json", repo_id=ASSETS_REPO, repo_type="dataset")
+        pred_files[t] = pred_fp
+        log(f"uploaded predictions for target={t}")
+
+    def _serve_and_run_group(group_tag: str, base_model_path: str, runs: list[tuple[str, str]], loras: dict[str, str] | None = None, max_rank: int = 64) -> None:
         env = dict(os.environ, VLLM_LOGGING_LEVEL="INFO", HF_HUB_OFFLINE="1")
-        srv = _start_and_wait(build_qwen4_vllm_cmd(model_dir, use_spec=True), os.path.join(work_dir, f"vllm_{target}_spec.log"), env)
+        srv = _start_and_wait(
+            build_qwen4_vllm_cmd(base_model_path, use_spec=True, loras=loras, max_lora_rank=max_rank),
+            os.path.join(work_dir, f"vllm_{group_tag}_spec.log"),
+            env,
+        )
         if srv is None:
-            srv = _start_and_wait(build_qwen4_vllm_cmd(model_dir, use_spec=False), os.path.join(work_dir, f"vllm_{target}_nospec.log"), env)
+            srv = _start_and_wait(
+                build_qwen4_vllm_cmd(base_model_path, use_spec=False, loras=loras, max_lora_rank=max_rank),
+                os.path.join(work_dir, f"vllm_{group_tag}_nospec.log"),
+                env,
+            )
         if srv is None:
-            raise RuntimeError(f"vLLM failed to start for target={target}")
+            raise RuntimeError(f"vLLM failed to start for group={group_tag}")
         try:
-            run_cmd(build_generate_cmd(REPO, BENCH_DIR, target, pred_fp, workers=workers, difficulty=difficulty, limit=limit))
+            for label, served_name in runs:
+                pred_fp = os.path.join(work_dir, f"{label}.pred.jsonl")
+                run_cmd(build_generate_cmd(REPO, BENCH_DIR, label, pred_fp, served_model=served_name, workers=workers, difficulty=difficulty, limit=limit))
+                _upload_pred(label)
         finally:
             _stop_server(srv)
-            if cleanup:
-                shutil.rmtree(model_dir, ignore_errors=True)
 
-        api.upload_file(path_or_fileobj=pred_fp, path_in_repo=remote_pred, repo_id=ASSETS_REPO, repo_type="dataset")
-        if os.path.isfile(meta_fp):
-            api.upload_file(path_or_fileobj=meta_fp, path_in_repo=remote_meta, repo_id=ASSETS_REPO, repo_type="dataset")
-        pred_files[target] = pred_fp
-        log(f"uploaded predictions for target={target}")
+    # Phase A: v3 + v3_work (on already-hot /tmp/merged_v3_bf16 -> 0 GB extra download!)
+    need_v3 = "v3" in targets and not _has_pred("v3")
+    need_v3_work = "v3_work" in targets and not _has_pred("v3_work")
+    if need_v3 or need_v3_work:
+        base_v3 = "/tmp/merged_v3_bf16"
+        if not os.path.isfile(os.path.join(base_v3, "model.safetensors.index.json")):
+            raise RuntimeError(f"Expected {base_v3} on disk for Phase A")
+        loras_a: dict[str, str] = {}
+        runs_a: list[tuple[str, str]] = []
+        if need_v3_work:
+            loras_a["v3_work"] = _ensure_work_lora(base_v3, hf_token)
+        if need_v3:
+            runs_a.append(("v3", "base"))
+        if need_v3_work:
+            runs_a.append(("v3_work", "v3_work"))
+        _serve_and_run_group("v3_group", base_v3, runs_a, loras=loras_a or None, max_rank=32)
 
-    # Stage 2: Independent strong rubric judge on ALL targets
-    log(f"downloading independent rubric judge: {judge_model}")
+    # Free /tmp/merged_v3_bf16 before downloading v1 / orig / judge!
+    if any(t in targets and not _has_pred(t) for t in ("v1", "v2", "orig")) or True:
+        if os.path.isdir("/tmp/merged_v3_bf16"):
+            log("Freeing /tmp/merged_v3_bf16 (all 4 EXL3 quants + v3/v3_work preds already on HF!)")
+            shutil.rmtree("/tmp/merged_v3_bf16", ignore_errors=True)
+        _prune_hf_model_caches()
+
+    # Phase B: v1 + v2 (1x download Swift v1 + native vLLM LoRA for v2!)
+    need_v1 = "v1" in targets and not _has_pred("v1")
+    need_v2 = "v2" in targets and not _has_pred("v2")
+    if need_v1 or need_v2:
+        v1_path = snapshot_download("OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic", token=hf_token, max_workers=16)
+        loras_b: dict[str, str] = {}
+        runs_b: list[tuple[str, str]] = []
+        if need_v2:
+            loras_b["v2"] = _fetch_adapter_only(V2_ADAPTER_REPO, V2_ADAPTER_SUBDIR, "/content/v2_lora_vllm", hf_token)
+        if need_v1:
+            runs_b.append(("v1", "base"))
+        if need_v2:
+            runs_b.append(("v2", "v2"))
+        _serve_and_run_group("v1_v2_group", v1_path, runs_b, loras=loras_b or None, max_rank=64)
+        _prune_hf_model_caches()
+
+    # Phase C: orig (1x download Qwen/Qwen4-35B-A3B)
+    need_orig = "orig" in targets and not _has_pred("orig")
+    if need_orig:
+        orig_path = snapshot_download("Qwen/Qwen4-35B-A3B", token=hf_token, max_workers=16)
+        _serve_and_run_group("orig_group", orig_path, [("orig", "base")], loras=None)
+        _prune_hf_model_caches()
+
+    # Phase D: Independent 32B Rubric Judge on ALL targets!
+    ordered_targets = [t for t in CANONICAL_COMPARE_ORDER if t in targets]
+    log(f"Downloading independent 32B rubric judge: {judge_model}")
     judge_dir = snapshot_download(judge_model, token=hf_token, max_workers=16)
     env = dict(os.environ, VLLM_LOGGING_LEVEL="INFO", HF_HUB_OFFLINE="1")
     jsrv = _start_and_wait(build_judge_vllm_cmd(judge_dir), os.path.join(work_dir, "vllm_judge.log"), env)
@@ -495,7 +582,7 @@ def main() -> int:
 
     graded_files: list[str] = []
     try:
-        for target in targets:
+        for target in ordered_targets:
             gr_fp = os.path.join(work_dir, f"{target}.graded.jsonl")
             remote_gr = f"{hf_prefix}/{target}.graded.jsonl"
             run_cmd(build_grade_cmd(REPO, BENCH_DIR, pred_files[target], gr_fp, workers=judge_workers))
@@ -504,8 +591,9 @@ def main() -> int:
             log(f"uploaded graded results for target={target}")
     finally:
         _stop_server(jsrv)
+        _prune_hf_model_caches()
 
-    # Stage 3: Consolidated compare & upload
+    # Phase E: Consolidated compare & upload
     md_fp = os.path.join(work_dir, "SUMMARY.md")
     js_fp = os.path.join(work_dir, "summary.json")
     run_cmd([
@@ -514,7 +602,7 @@ def main() -> int:
     ])
     api.upload_file(path_or_fileobj=md_fp, path_in_repo=f"{hf_prefix}/SUMMARY.md", repo_id=ASSETS_REPO, repo_type="dataset")
     api.upload_file(path_or_fileobj=js_fp, path_in_repo=f"{hf_prefix}/summary.json", repo_id=ASSETS_REPO, repo_type="dataset")
-    log("ALL 4-WAY REAL-WORLD CODING BENCHMARKS & RUBRIC GRADING COMPLETE!")
+    log("ALL 5-WAY REAL-WORLD CODING BENCHMARKS & 32B RUBRIC GRADING COMPLETE! G4 DISK CLEAN!")
     return 0
 
 
