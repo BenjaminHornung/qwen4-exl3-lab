@@ -187,17 +187,26 @@ def call_chat(
     }
 
 
+def _loads_tolerant(raw: str) -> dict[str, Any]:
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        # Repair unescaped backslashes (e.g. Windows paths `C:\AI\...` or regexes `\d` in judge rationales)
+        fixed = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", raw)
+        return json.loads(fixed, strict=False)
+
+
 def extract_json_object(text: str) -> dict[str, Any]:
     """Robustly extract the outermost JSON object from judge output."""
     s = (text or "").strip()
     # Strip fenced ```json ... ```
     m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, flags=re.S | re.I)
     if m:
-        return json.loads(m.group(1))
+        return _loads_tolerant(m.group(1))
     start = s.find("{")
     end = s.rfind("}")
     if start != -1 and end > start:
-        return json.loads(s[start : end + 1])
+        return _loads_tolerant(s[start : end + 1])
     raise ValueError(f"No JSON object found in judge output: {s[:200]!r}")
 
 

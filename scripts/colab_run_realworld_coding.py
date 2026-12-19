@@ -729,9 +729,11 @@ def main() -> int:
             for target in need_grade:
                 gr_fp = os.path.join(work_dir, f"{target}.graded.jsonl")
                 remote_gr = f"{hf_prefix}/{target}.graded.jsonl"
-                run_cmd(build_grade_cmd(REPO, BENCH_DIR, pred_files[target], gr_fp, workers=judge_workers))
+                rc = run_cmd(build_grade_cmd(REPO, BENCH_DIR, pred_files[target], gr_fp, workers=judge_workers), check=False)
+                if not os.path.isfile(gr_fp):
+                    raise RuntimeError(f"Grading produced no output file for target={target} (rc={rc})")
                 api.upload_file(path_or_fileobj=gr_fp, path_in_repo=remote_gr, repo_id=ASSETS_REPO, repo_type="dataset")
-                log(f"uploaded graded results for target={target}")
+                log(f"uploaded graded results for target={target} (rc={rc})")
         finally:
             _stop_server(jsrv)
             _prune_hf_model_caches()
