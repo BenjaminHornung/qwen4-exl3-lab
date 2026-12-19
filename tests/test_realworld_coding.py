@@ -98,7 +98,14 @@ def test_compare_and_eval_runner_template_compat(tmp_path: Path):
 
 
 def test_colab_runner_builders_and_dry_run():
-    assert colab_rw.parse_targets("orig,v1,v2,v3") == ["orig", "v1", "v2", "v3"]
+    assert colab_rw.parse_targets("orig,v1,v2,v3,v3_work,nemochonk_95b") == [
+        "orig",
+        "v1",
+        "v2",
+        "v3",
+        "v3_work",
+        "nemochonk_95b",
+    ]
     with pytest.raises(ValueError):
         colab_rw.parse_targets("bogus")
     qcmd = colab_rw.build_qwen4_vllm_cmd("/tmp/m", use_spec=True)
