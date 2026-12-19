@@ -91,7 +91,7 @@ def build_qwen4_vllm_cmd(
     model_path: str,
     *,
     use_spec: bool = True,
-    max_len: int = 16384,
+    max_len: int = 8192,
     loras: dict[str, str] | None = None,
     max_lora_rank: int = 64,
 ) -> list[str]:
@@ -112,9 +112,9 @@ def build_qwen4_vllm_cmd(
         "--max-model-len",
         str(max_len),
         "--max-num-seqs",
-        "32",
+        "24",
         "--gpu-memory-utilization",
-        "0.92",
+        "0.95",
         "--language-model-only",
         "--reasoning-parser",
         "qwen4",
@@ -123,7 +123,7 @@ def build_qwen4_vllm_cmd(
         "--seed",
         "0",
     ]
-    if use_spec:
+    if use_spec and not loras:
         cmd += ["--speculative-config", MTP_SPEC]
     if loras:
         cmd += [
@@ -131,7 +131,7 @@ def build_qwen4_vllm_cmd(
             "--max-lora-rank",
             str(max_lora_rank),
             "--max-loras",
-            str(max(2, len(loras))),
+            str(max(1, len(loras))),
             "--lora-modules",
         ] + [f"{name}={path}" for name, path in loras.items()]
     return cmd
@@ -487,12 +487,14 @@ def _ensure_work_lora(base_v3: str, hf_token: str) -> str:
 def run_dry_run() -> int:
     targets = parse_targets("orig,v1,v2,v3,v3_work,nemochonk_95b")
     assert targets == ["orig", "v1", "v2", "v3", "v3_work", "nemochonk_95b"]
-    qcmd = build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", use_spec=True, loras={"v3_work": "/tmp/lora"})
+    qcmd = build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", use_spec=True, loras=None)
+    qcmd_lora = build_qwen4_vllm_cmd("/tmp/merged_v3_bf16", use_spec=True, loras={"v3_work": "/tmp/lora"})
     jcmd = build_judge_vllm_cmd("/tmp/judge_qwen25_32b")
     gcmd = build_generate_cmd(REPO, BENCH_DIR, "v3_work", "/tmp/v3_work.pred.jsonl", served_model="v3_work", workers=24)
     grcmd = build_grade_cmd(REPO, BENCH_DIR, "/tmp/v3_work.pred.jsonl", "/tmp/v3_work.graded.jsonl", workers=16)
     lcmd = build_work_lora_train_cmd(REPO, "/tmp/merged_v3_bf16", "/tmp/rw_sft.jsonl", "/tmp/out_lora", max_steps=450)
-    assert "--reasoning-parser" in qcmd and '"method":"mtp"' in shlex.join(qcmd) and "--enable-lora" in qcmd
+    assert "--reasoning-parser" in qcmd and '"method":"mtp"' in shlex.join(qcmd)
+    assert "--enable-lora" in qcmd_lora and '"method":"mtp"' not in shlex.join(qcmd_lora)
     assert "--language-model-only" not in jcmd and "--reasoning-parser" not in jcmd
     assert "--workers 24" in shlex.join(gcmd) and "--model v3_work" in shlex.join(gcmd)
     assert "--workers 16" in shlex.join(grcmd)
