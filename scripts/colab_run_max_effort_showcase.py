@@ -376,6 +376,7 @@ def run_dry_run() -> int:
 
 
 def run_live() -> int:
+    global rw
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     if not hf_token:
         raise RuntimeError("HF_TOKEN is required")
@@ -389,7 +390,6 @@ def run_live() -> int:
 
     # Reload rw from freshly synced REPO so cache-pruning fixes take effect immediately
     sys.modules.pop("colab_run_realworld_coding", None)
-    global rw
     rw = _load_rw_module()
     rw._bootstrap_fresh_vm(REPO)
     shutil.rmtree("/root/.cache/huggingface/hub/blobs", ignore_errors=True)
